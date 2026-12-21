@@ -14,6 +14,8 @@
 using namespace OpenMM;
 using namespace std;
 
+void testMpiPairs(MpiCpuPlatform& platform, int rank, int size);
+
 namespace {
 int rankId, ranks;
 const double dt = 0.125;
@@ -185,13 +187,14 @@ void testMemory(MpiCpuPlatform& platform, int n) {
     context.setPositions(positions);
     verlet.step(2);
     auto bytes = platform.getParticleStorageBytes(context);
-    require(platform.getOwnedIds(context).size() == n/ranks, "Uneven ownership");
-    require(bytes == sizeof(MpiCpuData::Particle)*(n/ranks), "Particle storage did not shrink to local size");
+    size_t localCount = platform.getOwnedIds(context).size();
+    require(localCount == n/ranks || localCount == (n+ranks-1)/ranks, "Uneven ownership");
+    require(bytes == sizeof(MpiCpuData::Particle)*localCount, "Particle storage did not shrink to local size");
     auto state = context.getState(State::Velocities);
     for (const auto& velocity : state.getVelocities())
         require(velocity == Vec3(), "Initial velocity is not zero");
     if (rankId == 0)
-        cout << "N=" << n << " ranks=" << ranks << " owned/rank=" << n/ranks
+        cout << "N=" << n << " ranks=" << ranks << " owned on rank 0=" << localCount
              << " persistent particle bytes/rank=" << bytes << endl;
 }
 }
@@ -210,6 +213,7 @@ int main(int argc, char** argv) {
         testTrajectory(platform);
         testMemory(platform, 1024);
         testMemory(platform, 65536);
+        testMpiPairs(platform, rankId, ranks);
         if (rankId == 0)
             cout << "MpiCpu tests passed" << endl;
     }

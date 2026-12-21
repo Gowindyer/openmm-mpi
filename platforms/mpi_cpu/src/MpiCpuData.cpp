@@ -1,4 +1,6 @@
 #include "MpiCpuPlatform.h"
+#include "MpiNeighborList.h"
+#include "openmm/CustomNonbondedForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
 #include <algorithm>
@@ -10,11 +12,27 @@
 using namespace OpenMM;
 using namespace std;
 
-MpiCpuData::MpiCpuData(const System& system) : count(system.getNumParticles()) {
+double MpiCpuData::parseCellScale(const string& value) {
+    if (value == "0.5")
+        return 0.5;
+    if (value == "1")
+        return 1;
+    if (value == "2")
+        return 2;
+    return 0;
+}
+
+MpiCpuData::MpiCpuData(const System& system, const string& cellScale) :
+        count(system.getNumParticles()), cellScale(cellScale) {
     MPI_Comm_dup(MPI_COMM_WORLD, &comm);
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
     system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
+    double cutoff = 0;
+    for (int i = 0; i < system.getNumForces(); i++)
+        cutoff = max(cutoff, dynamic_cast<const CustomNonbondedForce&>(system.getForce(i)).getCutoffDistance());
+    if (cutoff > 0)
+        neighbors = make_unique<MpiNeighborList>(cutoff, parseCellScale(cellScale));
 
     static_assert(sizeof(Vec3) == 3*sizeof(double) && is_standard_layout<Vec3>::value);
     static_assert(is_standard_layout<Particle>::value);
@@ -95,15 +113,23 @@ void MpiCpuData::setField(const vector<Vec3>& values, Vec3 Particle::*field) {
                  local.data(), (int) local.size(), vecType, 0, comm);
     for (size_t i = 0; i < local.size(); i++)
         owned[i].*field = local[i];
-    if (field == &Particle::position)
+    if (field == &Particle::position) {
+        if (neighbors)
+            neighbors->invalidate();
         migrate();
+    }
 }
 
 void MpiCpuData::getField(vector<Vec3>& values, Vec3 Particle::*field) const {
-    Transfer transfer(*this);
-    vector<Vec3> local(owned.size()), packed(transfer.ids.size());
+    vector<Vec3> local(owned.size());
     for (size_t i = 0; i < local.size(); i++)
         local[i] = owned[i].*field;
+    gather(values, local);
+}
+
+void MpiCpuData::gather(vector<Vec3>& values, const vector<Vec3>& local) const {
+    Transfer transfer(*this);
+    vector<Vec3> packed(transfer.ids.size());
     MPI_Gatherv(local.data(), (int) local.size(), vecType, packed.data(), transfer.counts.data(),
                 transfer.offsets.data(), vecType, 0, comm);
     values.resize(packed.size());
@@ -144,6 +170,8 @@ void MpiCpuData::migrate() {
     MPI_Alltoallv(send.data(), sendCounts.data(), sendOffsets.data(), particleType,
                   recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
     if (outgoing || incoming) {
+        if (neighbors)
+            neighbors->invalidate();
         // Release the old allocation even if a previously dense rank becomes empty.
         vector<Particle> updated;
         updated.reserve(owned.size()-outgoing+incoming);
@@ -152,5 +180,6 @@ void MpiCpuData::migrate() {
                 updated.push_back(p);
         updated.insert(updated.end(), recv.begin(), recv.end());
         owned.swap(updated);
+        vector<Vec3>().swap(forces);
     }
 }
