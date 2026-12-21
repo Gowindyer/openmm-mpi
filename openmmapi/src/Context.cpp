@@ -29,6 +29,7 @@
 
 #include "openmm/Context.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/DistributedPlatform.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/ForceImpl.h"
 #include <cmath>
@@ -117,7 +118,7 @@ State Context::getState(int types, bool enforcePeriodicBox, int groups) const {
     if (types&State::Positions) {
         vector<Vec3> positions;
         impl->getPositions(positions, enforcePeriodicBox);
-        if (enforcePeriodicBox) {
+        if (enforcePeriodicBox && !positions.empty()) {
             const vector<vector<int> >& molecules = impl->getMolecules();
             for (auto& mol : molecules) {
                 // Find the molecule center.
@@ -185,13 +186,13 @@ void Context::setStepCount(long long count) {
 }
 
 void Context::setPositions(const vector<Vec3>& positions) {
-    if ((int) positions.size() != impl->getSystem().getNumParticles())
+    if ((int) positions.size() != impl->getSystem().getNumParticles() && !dynamic_cast<DistributedPlatform*>(&getPlatform()))
         throw OpenMMException("Called setPositions() on a Context with the wrong number of positions");
     impl->setPositions(positions);
 }
 
 void Context::setVelocities(const vector<Vec3>& velocities) {
-    if ((int) velocities.size() != impl->getSystem().getNumParticles())
+    if ((int) velocities.size() != impl->getSystem().getNumParticles() && !dynamic_cast<DistributedPlatform*>(&getPlatform()))
         throw OpenMMException("Called setVelocities() on a Context with the wrong number of velocities");
     impl->setVelocities(velocities);
 }
@@ -199,13 +200,18 @@ void Context::setVelocities(const vector<Vec3>& velocities) {
 void Context::setVelocitiesToTemperature(double temperature, int randomSeed) {
     const Integrator& integrator = impl->getIntegrator();
     const System& system = impl->getSystem();
-    vector<Vec3> velocities = integrator.getVelocitiesForTemperature(system, temperature, randomSeed);
+    // The output rank supplies the global input to the distributed setter.
+    const auto* distributed = dynamic_cast<const DistributedPlatform*>(&getPlatform());
+    bool generate = !distributed || distributed->isOutputRank(*this);
+    vector<Vec3> velocities;
+    if (generate)
+        velocities = integrator.getVelocitiesForTemperature(system, temperature, randomSeed);
     double offset = integrator.getVelocityTimeOffset();
     if (offset != 0.0) {
         impl->calcForcesAndEnergy(true, false, -1);
         vector<Vec3> forces;
         impl->getForces(forces);
-        for (int i = 0; i < system.getNumParticles(); i++) {
+        for (int i = 0; i < (int) velocities.size(); i++) {
             double mass = system.getParticleMass(i);
             if (mass != 0.0)
                 velocities[i] -= (offset/mass)*forces[i];
@@ -244,6 +250,8 @@ void Context::computeVirtualSites() {
 }
 
 void Context::reinitialize(bool preserveState) {
+    if (dynamic_cast<DistributedPlatform*>(&getPlatform()))
+        throw OpenMMException("Reinitializing a distributed Context is not supported");
     const System& system = impl->getSystem();
     Integrator& integrator = impl->getIntegrator();
     Platform& platform = impl->getPlatform();
