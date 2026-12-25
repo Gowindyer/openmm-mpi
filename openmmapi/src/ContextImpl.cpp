@@ -34,6 +34,7 @@
 #include "openmm/kernels.h"
 #include "openmm/internal/ForceImpl.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/DistributedPlatform.h"
 #include "openmm/State.h"
 #include "openmm/VirtualSite.h"
 #include "openmm/Context.h"
@@ -50,10 +51,20 @@ using namespace OpenMM;
 using namespace std;
 const static char CHECKPOINT_MAGIC_BYTES[] = "OpenMM Binary Checkpoint\n";
 
+DistributedPlatform::~DistributedPlatform() = default;
 
 ContextImpl::ContextImpl(Context& owner, const System& system, Integrator& integrator, Platform* platform, const map<string, string>& properties, ContextImpl* originalContext) :
         owner(owner), system(system), integrator(integrator), hasInitializedForces(false), hasSetPositions(false), integratorIsDeleted(false), hasMinimizeKernel(false),
         lastForceGroups(-1), platform(platform), platformData(NULL) {
+    // A distributed Platform must coordinate rejection before any local check below
+    // can make only one rank leave Context construction.
+    if (platform == NULL) {
+        char* defaultPlatform = getenv("OPENMM_DEFAULT_PLATFORM");
+        if (defaultPlatform != NULL)
+            platform = &Platform::getPlatformByName(string(defaultPlatform));
+    }
+    if (auto* distributed = dynamic_cast<DistributedPlatform*>(platform))
+        distributed->contextPreflight(system, integrator, properties, integrator.owner != NULL && integrator.owner != &owner);
     int numParticles = system.getNumParticles();
     if (numParticles == 0)
         throw OpenMMException("Cannot create a Context for a System with no particles");
@@ -127,14 +138,9 @@ ContextImpl::ContextImpl(Context& owner, const System& system, Integrator& integ
     
     vector<pair<double, Platform*> > candidatePlatforms;
     if (platform == NULL) {
-        char* defaultPlatform = getenv("OPENMM_DEFAULT_PLATFORM");
-        if (defaultPlatform != NULL)
-            platform = &Platform::getPlatformByName(string(defaultPlatform));
-    }
-    if (platform == NULL) {
         for (int i = 0; i < Platform::getNumPlatforms(); i++) {
             Platform& p = Platform::getPlatform(i);
-            if (p.supportsKernels(kernelNames))
+            if (dynamic_cast<DistributedPlatform*>(&p) == NULL && p.supportsKernels(kernelNames))
                 candidatePlatforms.push_back(make_pair(p.getSpeed(), &p));
         }
         if (candidatePlatforms.size() == 0)
@@ -186,7 +192,8 @@ void ContextImpl::initialize() {
         parameters.insert(forceParameters.begin(), forceParameters.end());
     }
     integrator.initialize(*this);
-    updateStateDataKernel.getAs<UpdateStateDataKernel>().setVelocities(*this, vector<Vec3>(system.getNumParticles()));
+    if (dynamic_cast<DistributedPlatform*>(platform) == NULL)
+        updateStateDataKernel.getAs<UpdateStateDataKernel>().setVelocities(*this, vector<Vec3>(system.getNumParticles()));
 }
 
 ContextImpl::~ContextImpl() {
@@ -230,8 +237,8 @@ void ContextImpl::getPositions(std::vector<Vec3>& positions, bool allowPeriodic)
 }
 
 void ContextImpl::setPositions(const std::vector<Vec3>& positions) {
-    hasSetPositions = true;
     updateStateDataKernel.getAs<UpdateStateDataKernel>().setPositions(*this, positions);
+    hasSetPositions = true;
     integrator.stateChanged(State::Positions);
 }
 

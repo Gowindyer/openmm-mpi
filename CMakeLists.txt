@@ -381,6 +381,13 @@ IF(OPENMM_BUILD_CPU_LIB)
    ADD_SUBDIRECTORY(platforms/cpu)
 ENDIF(OPENMM_BUILD_CPU_LIB)
 
+# Experimental distributed CPU state-ownership platform.
+SET(OPENMM_BUILD_MPI_CPU_LIB OFF CACHE BOOL "Build experimental MPI CPU platform")
+IF(OPENMM_BUILD_MPI_CPU_LIB)
+   FIND_PACKAGE(MPI REQUIRED COMPONENTS CXX)
+   ADD_SUBDIRECTORY(platforms/mpi_cpu)
+ENDIF()
+
 # Serialization support
 #
 # This must come before the plugins below: it declares
