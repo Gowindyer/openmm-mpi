@@ -31,17 +31,18 @@ def main():
         if labels != ref["frame_labels"].tolist():
             raise ValueError("Frame order differs between positions and reference results")
         # The reference array axis is independent of the XML force group.
-        term = ref["force_names"].tolist().index("repulsion_attraction")
+        names = ref["force_names"].tolist()
+        terms = [names.index("harmonic_bond"), names.index("repulsion_attraction")]
         positions = coords["positions_nm"]
-        energies = ref["energies_kj_mol"][:, term]
-        forces = ref["forces_kj_mol_nm"][:, term]
+        energies = ref["energies_kj_mol"][:, terms]
+        forces = ref["forces_kj_mol_nm"][:, terms]
     args.output.mkdir(parents=True, exist_ok=True)
     # Preserve the full XML so the test can also check collective rejection.
     (args.output / "system.xml").write_bytes((args.source / CASE / "approved_system.xml").read_bytes())
-    with (args.output / "frames.txt").open("w", encoding="ascii") as output:
+    with (args.output / "bonded_frames.txt").open("w", encoding="ascii") as output:
         for i, label in enumerate(labels):
-            print(label, format(energies[i], ".17g"), file=output)
-            np.savetxt(output, np.column_stack((positions[i], forces[i])), fmt="%.17g")
+            print(label, *(format(value, ".17g") for value in energies[i]), file=output)
+            np.savetxt(output, np.column_stack((positions[i], *forces[i])), fmt="%.17g")
 
 
 if __name__ == "__main__":

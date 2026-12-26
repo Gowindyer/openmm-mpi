@@ -1,6 +1,7 @@
 #include "MpiCustomNonbonded.h"
 #include "MpiNeighborList.h"
 #include "ReferenceTabulatedFunction.h"
+#include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/CompiledExpressionSet.h"
 #include "openmm/internal/ContextImpl.h"
@@ -174,11 +175,37 @@ KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform) {
 array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const Vec3* box) {
     ForceFingerprint fingerprint;
     fingerprint.add(system.getNumForces());
+    int bondCount = 0;
     map<string, double> defaults;
     for (int f = 0; f < system.getNumForces(); f++) {
         const Force& base = system.getForce(f);
+        fingerprint.add(base.getForceGroup());
+        if (typeid(base) == typeid(HarmonicBondForce)) {
+            const auto& force = static_cast<const HarmonicBondForce&>(base);
+            if (force.getNumBonds() > numeric_limits<int>::max()-bondCount)
+                throw OpenMMException("MpiCpu bond count exceeds the topology index limit");
+            bondCount += force.getNumBonds();
+            fingerprint.add(string("HarmonicBondForce"));
+            fingerprint.add(force.usesPeriodicBoundaryConditions());
+            fingerprint.add(force.getNumBonds());
+            for (int i = 0; i < force.getNumBonds(); i++) {
+                int a, b;
+                double length, k;
+                force.getBondParameters(i, a, b, length, k);
+                if (min(a, b) < 0 || max(a, b) >= system.getNumParticles())
+                    throw OpenMMException("Invalid HarmonicBondForce particle index");
+                if (!isfinite(length) || length < 0 || !isfinite(k))
+                    throw OpenMMException("Invalid HarmonicBondForce parameters");
+                fingerprint.add(a);
+                fingerprint.add(b);
+                fingerprint.add(length);
+                fingerprint.add(k);
+            }
+            continue;
+        }
         if (typeid(base) != typeid(CustomNonbondedForce))
             throw OpenMMException("Unsupported Force class: "+base.getName());
+        fingerprint.add(string("CustomNonbondedForce"));
         const auto& force = static_cast<const CustomNonbondedForce&>(base);
         if (force.getNonbondedMethod() != CustomNonbondedForce::CutoffPeriodic ||
                 force.getUseSwitchingFunction() || force.getUseLongRangeCorrection() ||
@@ -193,7 +220,6 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
         if (force.getNumParticles() != system.getNumParticles())
             throw OpenMMException("Incorrect CustomNonbondedForce particle count");
         fingerprint.add(force.getEnergyFunction());
-        fingerprint.add(force.getForceGroup());
         fingerprint.add(cutoff);
         set<string> variables = {"r"};
         fingerprint.add(force.getNumGlobalParameters());

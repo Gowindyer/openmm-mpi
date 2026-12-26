@@ -28,6 +28,7 @@ MpiCpuPlatform::MpiCpuPlatform() {
     registerKernelFactory(MinimizeKernel::Name(), factory);
     registerKernelFactory(IntegrateVerletStepKernel::Name(), factory);
     registerKernelFactory(CalcCustomNonbondedForceKernel::Name(), factory);
+    registerKernelFactory(CalcHarmonicBondForceKernel::Name(), factory);
 }
 
 const string& MpiCpuPlatform::getName() const {
@@ -39,7 +40,7 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 3;
+constexpr int compatibilityVersion = 4;
 const char* issueMessages[] = {"", "empty System", "constraints are unsupported",
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
     "invalid platform properties (CellScale must be 0.5, 1 or 2)", "expected VerletIntegrator", "expected a finite positive step size",
@@ -188,6 +189,7 @@ void MpiCpuPlatform::recordPairs(Context& context, bool enable) const {
     auto& data = *static_cast<MpiCpuData*>(getContextImpl(context).getPlatformData());
     data.recordPairs = enable;
     vector<array<int, 3>>().swap(data.diagnostics.evaluated);
+    vector<array<int, 2>>().swap(data.diagnostics.evaluatedBonds);
 }
 
 const MpiPairDiagnostics& MpiCpuPlatform::getPairDiagnostics(const Context& context) const {

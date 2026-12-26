@@ -15,6 +15,7 @@ using namespace OpenMM;
 using namespace std;
 
 void testMpiPairs(MpiCpuPlatform& platform, int rank, int size);
+void testMpiBonds(MpiCpuPlatform& platform, int rank, int size);
 void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& directory);
 
 namespace {
@@ -218,6 +219,7 @@ int main(int argc, char** argv) {
             testMemory(platform, 1024);
             testMemory(platform, 65536);
             testMpiPairs(platform, rankId, ranks);
+            testMpiBonds(platform, rankId, ranks);
         }
         if (rankId == 0)
             cout << "MpiCpu tests passed" << endl;

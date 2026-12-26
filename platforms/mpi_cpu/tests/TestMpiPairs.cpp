@@ -1,7 +1,6 @@
-#include "MpiCpuPlatform.h"
-#include "openmm/Context.h"
+#include "MpiTestUtils.h"
 #include "openmm/CustomNonbondedForce.h"
-#include "openmm/HarmonicBondForce.h"
+#include "openmm/HarmonicAngleForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
 #include "openmm/VerletIntegrator.h"
@@ -59,7 +58,9 @@ vector<Key> bruteForce(const System& system, const vector<Vec3>& positions, int 
     system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
     vector<Key> expected;
     for (int f = 0; f < system.getNumForces(); f++) {
-        const auto& force = dynamic_cast<const CustomNonbondedForce&>(system.getForce(f));
+        if (!dynamic_cast<const CustomNonbondedForce*>(&system.getForce(f)))
+            continue;
+        const auto& force = static_cast<const CustomNonbondedForce&>(system.getForce(f));
         if (!(groups & (1<<force.getForceGroup())))
             continue;
         set<pair<int, int>> excluded;
@@ -114,7 +115,6 @@ void verifyPairs(MpiCpuPlatform& platform, const Context& context, const State& 
     check(valid, "Incorrect pair ownership, ordering or coverage");
 }
 
-namespace {
 void compareState(const State& actual, const State& ref, double tol) {
     check(actual.getStepCount() == ref.getStepCount(), "Incorrect step count");
     near(actual.getTime(), ref.getTime(), tol, "time");
@@ -132,6 +132,7 @@ void compareState(const State& actual, const State& ref, double tol) {
     check(sqrt(net.dot(net)) < 1e-10, "Nonzero net force after reverse exchange");
 }
 
+namespace {
 void testCells(MpiCpuPlatform& platform, int rank, int size) {
     System system;
     makeBox(system, 256);
@@ -455,7 +456,7 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
         }
         throw runtime_error("Expected collective rejection of "+expected);
     };
-    reject([](auto& s, auto&) { s.addForce(new HarmonicBondForce()); }, "Unsupported Force");
+    reject([](auto& s, auto&) { s.addForce(new HarmonicAngleForce()); }, "Unsupported Force");
     reject([](auto&, auto& f) { f.setEnergyFunction("r+missing"); }, "Unknown");
     reject([](auto&, auto& f) { f.addInteractionGroup({0}, {1}); }, "interaction groups");
     reject([](auto&, auto& f) { f.setCutoffDistance(2.1); }, "cutoff");
