@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -78,14 +79,17 @@ vector<Key> bruteForce(const System& system, const vector<Vec3>& positions, int 
     }
     return expected;
 }
+}
 
 void verifyPairs(MpiCpuPlatform& platform, const Context& context, const State& state, int rank, int size, int groups) {
     const auto& local = platform.getPairDiagnostics(context).evaluated;
     auto ids = platform.getOwnedIds(context);
     set<int> owned(ids.begin(), ids.end());
     vector<int> packed;
+    int valid = 1;
     for (auto key : local) {
-        check(owned.count(key[1]) && key[1] < key[2], "Incorrect pair owner or ordering");
+        if (!owned.count(key[1]) || key[1] >= key[2])
+            valid = 0;
         packed.insert(packed.end(), key.begin(), key.end());
     }
     int n = packed.size();
@@ -100,11 +104,17 @@ void verifyPairs(MpiCpuPlatform& platform, const Context& context, const State& 
             result.push_back({all[i], all[i+1], all[i+2]});
         sort(result.begin(), result.end());
         auto expected = bruteForce(context.getSystem(), state.getPositions(), groups);
-        check(result == expected, "Pair multiset differs from brute force (actual "+to_string(result.size())+
-                                  ", expected "+to_string(expected.size())+")");
+        if (result != expected) {
+            cerr << "Pair multiset differs from brute force (actual " << result.size()
+                 << ", expected " << expected.size() << ")" << endl;
+            valid = 0;
+        }
     }
+    MPI_Allreduce(MPI_IN_PLACE, &valid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    check(valid, "Incorrect pair ownership, ordering or coverage");
 }
 
+namespace {
 void compareState(const State& actual, const State& ref, double tol) {
     check(actual.getStepCount() == ref.getStepCount(), "Incorrect step count");
     near(actual.getTime(), ref.getTime(), tol, "time");
@@ -338,6 +348,96 @@ void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
     }
 }
 
+void testTables(MpiCpuPlatform& platform, int rank, int size) {
+    System system;
+    makeBox(system, 6);
+    auto& force = addTerm(system, 1.0, 3);
+    force.setEnergyFunction("strength*(a(lo,hi)*r^2+b(lo,hi)*r); lo=min(w1,w2); hi=max(w1,w2)");
+    // Rounding (0.4, 1.6) selects index 4 in a and index 6 in b.
+    auto* a = new Discrete2DFunction(2, 3, {1, 2, 3, 4, 5, 6});
+    force.addTabulatedFunction("a", a);
+    force.addTabulatedFunction("b", new Discrete2DFunction(3, 3, {1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    for (int i = 0; i < 6; i++)
+        force.setParticleParameters(i, {i == 1 || i == 2 ? 1.6 : 0.4});
+    force.addExclusion(4, 5);
+    VerletIntegrator verlet(0.001), refVerlet(0.001);
+    Context mpi(system, verlet, platform);
+    platform.recordPairs(mpi, true);
+    vector<Vec3> positions;
+    unique_ptr<Context> reference;
+    if (rank == 0) {
+        // Three pairs across the periodic seam, reversed types on the
+        // second pair and a cross-rank exclusion on the third.
+        for (double y : {0.0, 1.5, 3.0}) {
+            positions.emplace_back(-0.25, y, 0);
+            positions.emplace_back(0.25, y, 0);
+        }
+        reference.reset(new Context(system, refVerlet, Platform::getPlatformByName("Reference")));
+        reference->setPositions(positions);
+    }
+    mpi.setPositions(positions);
+    for (double strength : {0.7, 1.25}) {
+        mpi.setParameter("strength", strength);
+        auto state = mpi.getState(fields, false, 1<<3);
+        verifyPairs(platform, mpi, state, rank, size, 1<<3);
+        if (rank == 0) {
+            reference->setParameter("strength", strength);
+            compareState(state, reference->getState(fields), 1e-10);
+            near(state.getPotentialEnergy(), 2*strength*(5*0.25+7*0.5), 1e-12, "rectangular lookup");
+            near(state.getForces()[0][0], 12*strength, 1e-12, "table derivative");
+        }
+    }
+    check(platform.getPairDiagnostics(mpi).builds == 1, "Global parameter update rebuilt the list");
+    a->setFunctionParameters(2, 3, {1, 2, 3, 4, 0, 6});
+    bool rejected = false;
+    try {
+        force.updateParametersInContext(mpi);
+    }
+    catch (const OpenMMException& e) {
+        rejected = string(e.what()).find("new Context") != string::npos;
+    }
+    check(rejected, "Accepted an in-place table update");
+    auto oldState = mpi.getState(State::Energy);
+    VerletIntegrator newVerlet(0.001);
+    Context updated(system, newVerlet, platform);
+    updated.setPositions(positions);
+    auto newState = updated.getState(State::Energy);
+    if (rank == 0) {
+        near(oldState.getPotentialEnergy(), 2*1.25*(5*0.25+7*0.5), 1e-12, "original table snapshot");
+        near(newState.getPotentialEnergy(), 2*0.7*7*0.5, 1e-12, "updated table snapshot");
+    }
+}
+
+void testZeroAttraction(MpiCpuPlatform& platform, int rank, int size) {
+    // A zero coefficient only disables attraction. The repulsive term
+    // still contributes epsilon and a force of magnitude 24*epsilon/sigma.
+    System system;
+    makeBox(system, 2);
+    const double sigma = 0.462215, epsilon = 1.740544;
+    auto& force = addTerm(system, 1.0, 0);
+    force.setEnergyFunction("step(base-r)*(4*eps*(s^12-s^6)+eps)-eps*attract(w1,w2);"
+                            "base=sigma*2^(1/6); s=sigma/r");
+    force.addGlobalParameter("eps", epsilon);
+    force.addGlobalParameter("sigma", sigma);
+    force.addTabulatedFunction("attract", new Discrete2DFunction(2, 2, {1, 1, 1, 0}));
+    for (int i = 0; i < 2; i++)
+        force.setParticleParameters(i, {1});
+    VerletIntegrator verlet(0.001);
+    Context mpi(system, verlet, platform);
+    platform.recordPairs(mpi, true);
+    vector<Vec3> positions;
+    if (rank == 0)
+        positions = {{-0.5*sigma, 0, 0}, {0.5*sigma, 0, 0}};
+    mpi.setPositions(positions);
+    auto state = mpi.getState(fields);
+    verifyPairs(platform, mpi, state, rank, size, -1);
+    if (rank == 0) {
+        near(state.getPotentialEnergy(), epsilon, 1e-11, "repulsion energy");
+        near(state.getForces()[0][0], -24*epsilon/sigma, 1e-11, "repulsion force");
+        near(state.getForces()[1][0], 24*epsilon/sigma, 1e-11, "reverse repulsion force");
+    }
+}
+
 void testRejection(MpiCpuPlatform& platform, int rank, int size) {
     auto reject = [&](auto change, const string& expected) {
         System system;
@@ -361,16 +461,55 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
     reject([](auto&, auto& f) { f.setCutoffDistance(2.1); }, "cutoff");
     reject([](auto&, auto& f) { f.addExclusion(1, 2); f.addExclusion(2, 1); }, "duplicate");
     reject([](auto&, auto& f) { f.setParticleParameters(2, {}); }, "parameter count");
+    reject([](auto&, auto& f) { f.addTabulatedFunction("a", new Discrete1DFunction({1, 2})); }, "Discrete2D");
+    reject([](auto&, auto& f) { f.addTabulatedFunction("", new Discrete2DFunction(1, 1, {1})); }, "Empty");
+    reject([](auto&, auto& f) {
+        f.addTabulatedFunction("a", new Discrete2DFunction(1, 1, {1}));
+        f.setEnergyFunction("r*a(w1,w2)+missing");
+    }, "Unknown");
+    reject([](auto&, auto& f) { f.addTabulatedFunction("a", new Discrete2DFunction(0, 2, {})); }, "dimensions");
+    reject([](auto&, auto& f) {
+        f.addTabulatedFunction("a", new Discrete2DFunction(1, 1, {numeric_limits<double>::infinity()}));
+    }, "Nonfinite");
+    reject([](auto&, auto& f) {
+        f.addTabulatedFunction("a", new Discrete2DFunction(1, 1, {2}));
+        f.addTabulatedFunction("a", new Discrete2DFunction(1, 1, {3}));
+    }, "duplicate");
     if (size > 1) {
         reject([](auto&, auto& f) { f.setCutoffDistance(1.2); }, "differ");
         reject([](auto&, auto& f) { f.setParticleParameters(3, {0.25}); }, "differ");
         reject([](auto&, auto& f) { f.addExclusion(1, 3); }, "differ");
+        // Keep the expression identical so only the table fingerprint
+        // can detect a changed name, layout or single element.
+        auto rejectTable = [&](const string& name, int nx, int ny, double value) {
+            System system;
+            makeBox(system, 2);
+            auto& force = addTerm(system, 1, 0);
+            if (rank == size-1)
+                force.addTabulatedFunction(name, new Discrete2DFunction(nx, ny, {1, value}));
+            else
+                force.addTabulatedFunction("a", new Discrete2DFunction(1, 2, {1, 2}));
+            VerletIntegrator verlet(0.001);
+            bool failed = false;
+            try {
+                Context context(system, verlet, platform);
+            }
+            catch (const OpenMMException& e) {
+                failed = string(e.what()).find("differ") != string::npos;
+            }
+            check(failed, "Accepted inconsistent table definitions");
+        };
+        rejectTable("b", 1, 2, 2);
+        rejectTable("a", 2, 1, 2);
+        rejectTable("a", 1, 2, 3);
     }
 }
 }
 
 void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
     testRejection(platform, rank, size);
+    testTables(platform, rank, size);
+    testZeroAttraction(platform, rank, size);
     testCells(platform, rank, size);
     testLennardJones(platform, rank, size);
     testSkin(platform, rank, size);

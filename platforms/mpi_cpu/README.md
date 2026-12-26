@@ -32,7 +32,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 2 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 3 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -42,11 +42,19 @@ positive cutoffs no larger than half the shortest box edge. The kernel uses
 Lepton for the energy and its radial derivative. Each term can have its own
 cutoff, force group, exclusions, per-particle parameters and globals. Call
 `setParameter()` with the same values on all ranks. Construct a new context
-for changes to per-particle parameters. As on CPU, the pair expression must
+for changes to per-particle parameters or tables. As on CPU, the pair expression must
 be symmetric under interchange of the two particles.
 
+Each term can use multiple named, static `Discrete2DFunction` tables.
+Preflight requires unique nonempty names, positive dimensions, finite
+values and matching definitions across ranks. The compiled expressions
+use the Reference platform's lookup semantics. The table values are
+replicated once per adapter on each rank. A zero table entry can turn
+off one part of a potential while another part still contributes, so
+the kernel evaluates the complete expression for each eligible pair.
+
 Preflight rejects other force classes, switching, long-range correction,
-interaction groups, computed values, tabulated functions, requested energy
+interaction groups, computed values, other table types, requested energy
 parameter derivatives, constraints, virtual sites and other integrators.
 Minimization, reinitialization and checkpoint operations are unsupported.
 
@@ -132,6 +140,7 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | --- | --- |
 | 2 moving particles | A buffered pair enters the cutoff without a rebuild, half-skin invalidation, empty ranks and collective failure on singular forces |
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
+| Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
 
@@ -141,3 +150,32 @@ Only the tests gather the pair multiset for comparison. The cell-size sweep
 reports total ghost copies divided by total owned particles and maximum
 pair work divided by mean pair work. These metrics describe communication
 volume and work distribution. They do not measure multi-node speedup.
+
+### Optional openMICRON POPC snapshots
+
+The default suite is self-contained. To exercise the experimental platform
+against saved Reference data, use a local openMICRON checkout at
+`242130492b83cdaf961155776651f2c385607332` and Python with NumPy. Set
+`OPENMICRON` to its path. From this repository's root, after the build above, run
+
+```sh
+python3 platforms/mpi_cpu/tests/prepare_popc.py \
+  "$OPENMICRON/tests/fixtures/isolf_physics" build-mpi/mpi-popc
+cmake -S . -B build-mpi -DOPENMM_MPI_CPU_POPC_FIXTURE="$PWD/build-mpi/mpi-popc"
+cmake --build build-mpi --target TestMpiCpu --parallel 4
+ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc_[1234]$'
+```
+
+The exporter checks all three input file hashes. Each rank needs read
+access to the exported XML. Only rank 0 reads the coordinates and saved
+nonbonded results. The test first checks that the full bonded system is
+rejected, then removes the two bonded terms in the test driver. The
+remaining force keeps group 3, the 4 × 4 table and all 896 exclusions.
+This projection is for static validation only.
+
+For each of three frames, four rank counts and three cell scales, the
+test checks the full pair multiset, potential energy and each force
+component. Absolute error limits against the saved nonbonded term are
+1e-6 kJ/mol for energy and 1e-5 kJ/(mol nm) for force. It also checks
+the current Reference build and reports one-thread CPU errors separately.
+Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.
