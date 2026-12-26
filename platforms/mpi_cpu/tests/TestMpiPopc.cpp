@@ -76,8 +76,8 @@ struct Errors {
             force = max(force, maxError(state.getForces(), snapshot.forces));
     }
 
-    void check(const string& label) const {
-        if (energy > 1e-6 || force > 1e-5)
+    void check(const string& label, bool mixed = false) const {
+        if (energy > (mixed ? 5e-3 : 1e-6) || force > (mixed ? 5e-3 : 1e-5))
             throw runtime_error(label+" differs from saved Reference results (energy "+to_string(energy)+
                                 ", max force component "+to_string(force)+")");
     }
@@ -97,11 +97,12 @@ struct TrajectoryErrors {
     }
 };
 
-void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system, const Snapshot& input) {
+void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system, const Snapshot& input,
+                    const string& kernel) {
     constexpr int steps = 12;
     constexpr int fields = both | State::Positions | State::Velocities;
     VerletIntegrator verlet(0.001), refVerlet(0.001), cpuVerlet(0.001);
-    Context mpi(system, verlet, platform);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
     platform.recordPairs(mpi, true);
     vector<Vec3> velocities;
     unique_ptr<Context> reference, cpu;
@@ -158,7 +159,7 @@ void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system
         if (rank != 0)
             return;
         auto report = [&](const string& name, const TrajectoryErrors& result, const TrajectoryErrors& limit) {
-            cout << "POPC trajectory ranks=" << size << " steps=" << steps << " migrations=" << migrations
+            cout << "POPC trajectory kernel=" << kernel << " ranks=" << size << " steps=" << steps << " migrations=" << migrations
                  << " bondBuilds=" << stats.bondBuilds << " against=" << name << " energyError=" << result.energy
                  << " kineticError=" << result.kinetic << " forceError=" << result.force
                  << " positionError=" << result.position << " velocityError=" << result.velocity << endl;
@@ -167,8 +168,10 @@ void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system
                 throw runtime_error("POPC trajectory differs from "+name);
         };
         // Absolute limits for potential, kinetic, force, position and velocity.
-        report("Reference", refErrors, {1e-8, 1e-9, 1e-8, 1e-10, 1e-9});
-        report("CPU", cpuErrors, {5e-3, 1e-4, 5e-3, 1e-8, 1e-6});
+        const TrajectoryErrors mixed = {5e-3, 1e-4, 5e-3, 1e-8, 1e-6};
+        const TrajectoryErrors scalar = {1e-8, 1e-9, 1e-8, 1e-10, 1e-9};
+        report("Reference", refErrors, kernel == "CpuVector" ? mixed : scalar);
+        report("CPU", cpuErrors, mixed);
     });
 }
 }
@@ -245,9 +248,9 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
         }
     });
 
-    for (string scale : {"0.5", "1", "2"}) {
+    auto testFrameSet = [&](const string& kernel, const string& scale) {
         VerletIntegrator verlet(0.001);
-        Context context(*system, verlet, platform, {{"CellScale", scale}});
+        Context context(*system, verlet, platform, {{"CellScale", scale}, {"NonbondedKernel", kernel}});
         platform.recordPairs(context, true);
         int builds = 0;
         for (const auto& frame : frames) {
@@ -273,16 +276,20 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
                     Errors errors;
                     for (const State* result : {&state, &energy, &forces})
                         errors.compare(*result, frame.expected.at(mask));
-                    cout << "POPC " << frame.label << " ranks=" << size << " cellScale=" << scale
+                    cout << "POPC " << frame.label << " kernel=" << kernel << " ranks=" << size << " cellScale=" << scale
                          << " mask=" << mask << " bonds=" << totals[3] << " angles=" << totals[4] << " bondGhosts=" << totals[5]
                          << " candidates=" << totals[0] << " pairs=" << totals[1] << " ghosts=" << totals[2]
                          << " builds=" << stats.builds << " bondBuilds=" << stats.bondBuilds
                          << " ownerBytes=" << stats.bondOwnerBytes << " ownerUpdates=" << stats.bondOwnerUpdates
                          << " energyError=" << errors.energy << " forceError=" << errors.force << endl;
-                    errors.check(frame.label);
+                    errors.check(frame.label, nonbonded && kernel == "CpuVector");
                 });
             }
         }
+    };
+    for (string kernel : {"Scalar", "CpuVector"}) {
+        for (string scale : {"0.5", "1", "2"})
+            testFrameSet(kernel, scale);
+        testTrajectory(platform, rank, size, *system, frames.front(), kernel);
     }
-    testTrajectory(platform, rank, size, *system, frames.front());
 }

@@ -20,6 +20,8 @@ extern "C" void registerPlatforms() {
 MpiCpuPlatform::MpiCpuPlatform() {
     platformProperties.push_back("CellScale");
     setPropertyDefaultValue("CellScale", "1");
+    platformProperties.push_back("NonbondedKernel");
+    setPropertyDefaultValue("NonbondedKernel", "Scalar");
     KernelFactory* factory = createMpiCpuKernelFactory();
     registerKernelFactory(CalcForcesAndEnergyKernel::Name(), factory);
     registerKernelFactory(UpdateStateDataKernel::Name(), factory);
@@ -41,10 +43,11 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 5;
+constexpr int compatibilityVersion = 6;
 const char* issueMessages[] = {"", "empty System", "constraints are unsupported",
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
-    "invalid platform properties (CellScale must be 0.5, 1 or 2)", "expected VerletIntegrator", "expected a finite positive step size",
+    "invalid platform properties (CellScale must be 0.5, 1 or 2 and NonbondedKernel must be Scalar or CpuVector)",
+    "expected VerletIntegrator", "expected a finite positive step size",
     "integrator already bound to a different Context"};
 
 Issue checkLocal(const System& system, const Integrator& integrator, const Vec3* box, bool properties, bool bound) {
@@ -90,13 +93,15 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     Vec3 box[3];
     system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
     string scale = properties.count("CellScale") ? properties.at("CellScale") : getPropertyDefaultValue("CellScale");
-    bool invalid = properties.size() != properties.count("CellScale") || MpiCpuData::parseCellScale(scale) == 0;
+    string kernel = properties.count("NonbondedKernel") ? properties.at("NonbondedKernel") : getPropertyDefaultValue("NonbondedKernel");
+    bool invalid = properties.size() != properties.count("CellScale")+properties.count("NonbondedKernel") ||
+                   MpiCpuData::parseCellScale(scale) == 0 || (kernel != "Scalar" && kernel != "CpuVector");
     int local[] = {checkLocal(system, integrator, box, invalid, integratorInUse),
                    compatibilityVersion, -compatibilityVersion, system.getNumParticles(), -system.getNumParticles()};
     array<unsigned char, 20> fingerprint{};
     string forceError;
     try {
-        fingerprint = validateMpiForces(system, box);
+        fingerprint = validateMpiForces(system, box, kernel == "CpuVector");
     }
     catch (const exception& error) {
         forceError = error.what();
@@ -128,7 +133,7 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     // the same broadcasts everywhere before reporting any discrepancy.
     double settings[] = {box[0][0], box[1][1], box[2][2], integrator.getStepSize(),
                          integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups()),
-                         MpiCpuData::parseCellScale(scale)};
+                         MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector")};
     double reference[1024];
     copy(begin(settings), end(settings), reference);
     MPI_Bcast(reference, (int) std::size(settings), MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -149,13 +154,20 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
 }
 
 void MpiCpuPlatform::contextCreated(ContextImpl& context, const map<string, string>& properties) const {
-    context.setPlatformData(new MpiCpuData(context.getSystem(), properties.count("CellScale") ?
-                                           properties.at("CellScale") : getPropertyDefaultValue("CellScale")));
+    string kernel = properties.count("NonbondedKernel") ? properties.at("NonbondedKernel") : getPropertyDefaultValue("NonbondedKernel");
+    auto* data = new MpiCpuData(context.getSystem(), properties.count("CellScale") ?
+                                properties.at("CellScale") : getPropertyDefaultValue("CellScale"));
+    data->useCpuVector = kernel == "CpuVector";
+    context.setPlatformData(data);
 }
 
 const string& MpiCpuPlatform::getPropertyValue(const Context& context, const string& property) const {
     if (property == "CellScale")
         return getData(context).cellScale;
+    if (property == "NonbondedKernel") {
+        static const string scalar = "Scalar", vector = "CpuVector";
+        return getData(context).useCpuVector ? vector : scalar;
+    }
     return Platform::getPropertyValue(context, property);
 }
 

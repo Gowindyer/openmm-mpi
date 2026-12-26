@@ -70,13 +70,16 @@ void tile(System& system, int side, vector<Vec3>& positions) {
 }
 
 void run(int argc, char** argv, int rank, int ranks) {
-    require(argc == 10, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, x drift and CPU threads (0 for MPI)");
+    require(argc == 10 || argc == 11, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
+            "x drift, CPU threads (0 for MPI) and optional MPI kernel (Scalar or CpuVector)");
     Platform::loadPluginLibrary(argv[1]);
     Platform::loadPluginLibrary(argv[2]);
     string directory = argv[3];
     int side = stoi(argv[4]), warmup = stoi(argv[5]), steps = stoi(argv[6]), repeats = stoi(argv[7]);
     double drift = stod(argv[8]);
     int threads = stoi(argv[9]);
+    string kernel = threads ? "CPU" : (argc == 11 ? argv[10] : "Scalar");
+    require(!threads || argc == 10, "Only MPI runs accept a kernel choice");
     require(side > 0 && side <= 128 && warmup > 0 && steps > 0 && repeats > 0 && isfinite(drift), "Invalid workload");
     require(threads >= 0 && (threads == 0 || ranks == 1), "Run CPU with a single rank");
     ifstream xml(directory+"/system.xml");
@@ -111,6 +114,8 @@ void run(int argc, char** argv, int rank, int ranks) {
     map<string, string> properties;
     if (threads)
         properties["Threads"] = to_string(threads);
+    else
+        properties["NonbondedKernel"] = kernel;
     VerletIntegrator verlet(0.001);
     Context context(*system, verlet, platform, properties);
     context.setPositions(positions);
@@ -134,12 +139,14 @@ void run(int argc, char** argv, int rank, int ranks) {
                     forceError = max(forceError, delta);
                 }
             // CPU evaluates the pair term in single precision on the larger box.
-            require(energyError <= (threads ? 0.01 : 1e-6) && forceError <= (threads ? 0.1 : 1e-5),
+            double energyLimit = threads ? 0.01 : (kernel == "CpuVector" ? 0.005 : 1e-6);
+            double forceLimit = threads ? 0.1 : (kernel == "CpuVector" ? 0.005 : 1e-5);
+            require(energyError <= energyLimit && forceError <= forceLimit,
                     "Tiled system mismatch, energy per tile error "+to_string(energyError)+", force error "+to_string(forceError));
         }
     }
     if (rank == 0)
-        cout << "platform,tiles,particles,ranks,threads,drift,warmup,steps,repeat,rank,initialEnergyErrorPerTile,initialForceError,"
+        cout << "platform,kernel,tiles,particles,ranks,threads,drift,warmup,steps,repeat,rank,initialEnergyErrorPerTile,initialForceError,"
              << "finalEnergyPerTile,wall_s,owned,ghosts,bondGhosts,candidates,builds,bondBuilds,pairs,migrants,ghostBytes,reverseBytes,calls,"
              << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
              << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s" << endl;
@@ -183,7 +190,7 @@ void run(int argc, char** argv, int rank, int ranks) {
         require(isfinite(endEnergy), "Nonfinite final energy");
         if (rank == 0)
             for (int r = 0; r < ranks; r++) {
-                cout << setprecision(15) << platform.getName() << "," << side << "," << system->getNumParticles()
+                cout << setprecision(15) << platform.getName() << "," << kernel << "," << side << "," << system->getNumParticles()
                      << "," << ranks << "," << max(1, threads) << "," << drift << "," << warmup << "," << steps
                      << "," << repeat << "," << r << "," << energyError << "," << forceError << "," << endEnergy;
                 for (size_t i = 0; i < row.size(); i++)

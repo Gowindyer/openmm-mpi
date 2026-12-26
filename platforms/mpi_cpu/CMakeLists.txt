@@ -7,6 +7,7 @@ add_library(OpenMMMpiCpu SHARED src/MpiCpuPlatform.cpp src/MpiCpuData.cpp src/Mp
 # Lepton's compiled expression layout depends on the core's JIT configuration.
 set_target_properties(OpenMMMpiCpu PROPERTIES COMPILE_FLAGS "${EXTRA_COMPILE_FLAGS}")
 target_link_libraries(OpenMMMpiCpu PRIVATE OpenMM MPI::MPI_CXX)
+target_include_directories(OpenMMMpiCpu PRIVATE ../cpu/include)
 set_target_properties(OpenMMMpiCpu PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 install(TARGETS OpenMMMpiCpu LIBRARY DESTINATION lib/plugins RUNTIME DESTINATION lib/plugins)
 
@@ -21,11 +22,15 @@ if(BUILD_TESTING AND OPENMM_BUILD_CPU_LIB)
     target_link_libraries(BenchmarkMpiPopc PRIVATE OpenMM OpenMMMpiCpu MPI::MPI_CXX)
     add_dependencies(BenchmarkMpiPopc OpenMMCPU)
     if(OPENMM_MPI_CPU_POPC_FIXTURE)
-        add_test(NAME BenchmarkMpiPopc_smoke
-            COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
-                    $<TARGET_FILE:BenchmarkMpiPopc> ${MPIEXEC_POSTFLAGS}
-                    $<TARGET_FILE:OpenMMCPU> $<TARGET_FILE:OpenMMMpiCpu> "${OPENMM_MPI_CPU_POPC_FIXTURE}" 2 2 4 2 0 0)
-        set_tests_properties(BenchmarkMpiPopc_smoke PROPERTIES PROCESSORS 2 TIMEOUT 45)
+        function(add_mpi_popc_smoke name)
+            add_test(NAME ${name}
+                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+                        $<TARGET_FILE:BenchmarkMpiPopc> ${MPIEXEC_POSTFLAGS}
+                        $<TARGET_FILE:OpenMMCPU> $<TARGET_FILE:OpenMMMpiCpu> "${OPENMM_MPI_CPU_POPC_FIXTURE}" 2 2 4 2 0 0 ${ARGN})
+            set_tests_properties(${name} PROPERTIES PROCESSORS 2 TIMEOUT 45)
+        endfunction()
+        add_mpi_popc_smoke(BenchmarkMpiPopc_smoke)
+        add_mpi_popc_smoke(BenchmarkMpiPopc_vector_smoke CpuVector)
     endif()
     function(add_mpi_cpu_test name ranks)
         add_test(NAME ${name}_${ranks}

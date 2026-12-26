@@ -1,11 +1,13 @@
 #include "MpiCustomNonbonded.h"
 #include "MpiNeighborList.h"
+#include "CpuCustomNonbondedVector.h"
 #include "ReferenceTabulatedFunction.h"
 #include "openmm/HarmonicAngleForce.h"
 #include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/CompiledExpressionSet.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/hardware.h"
 #include "lepton/Parser.h"
 #include "lepton/ParsedExpression.h"
 #include "lepton/Operation.h"
@@ -25,6 +27,12 @@ uint64_t pairKey(int a, int b) {
     return (uint64_t(min(a, b))<<32) | uint32_t(max(a, b));
 }
 
+int mpiVectorWidth() {
+    // Builds without the Lepton JIT only support four lanes, even on AVX.
+    const auto& widths = Lepton::CompiledVectorExpression::getAllowedWidths();
+    return getVectorWidth() == 8 && find(widths.begin(), widths.end(), 8) != widths.end() ? 8 : 4;
+}
+
 // Stream the static configuration without constructing a second global System.
 // The checksum detects accidental configuration differences between ranks.
 struct ForceFingerprint {
@@ -41,7 +49,7 @@ struct ForceFingerprint {
 // Preflight and kernel initialization must resolve custom function names
 // identically. Lepton clones the wrappers, which share the Reference
 // adapter's snapshot of the values for the lifetime of the expression.
-Lepton::ParsedExpression parseEnergy(const CustomNonbondedForce& force, ForceFingerprint* fingerprint = nullptr) {
+Lepton::ParsedExpression parseEnergy(const CustomNonbondedForce& force, bool useCpuVector, ForceFingerprint* fingerprint = nullptr) {
     map<string, Lepton::CustomFunction*> functions;
     vector<unique_ptr<Lepton::CustomFunction>> adapters;
     adapters.reserve(force.getNumTabulatedFunctions());
@@ -67,6 +75,8 @@ Lepton::ParsedExpression parseEnergy(const CustomNonbondedForce& force, ForceFin
             for (double value : values) {
                 if (!isfinite(value))
                     throw OpenMMException("Nonfinite Discrete2DFunction value: "+name);
+                if (useCpuVector && abs(value) > numeric_limits<float>::max())
+                    throw OpenMMException("Discrete2DFunction value exceeds CpuVector range: "+name);
                 fingerprint->add(value);
             }
         }
@@ -86,31 +96,48 @@ void checkVariables(const Lepton::ExpressionTreeNode& node, const set<string>& v
 
 class CustomKernel final : public CalcCustomNonbondedForceKernel {
 public:
-    explicit CustomKernel(const Platform& platform) : CalcCustomNonbondedForceKernel(Name(), platform) {}
+    CustomKernel(const Platform& platform, bool useCpuVector) :
+            CalcCustomNonbondedForceKernel(Name(), platform), useCpuVector(useCpuVector) {}
     void initialize(const System& system, const CustomNonbondedForce& force) override {
         for (index = 0; index < system.getNumForces(); index++)
             if (&system.getForce(index) == &force)
                 break;
         cutoff = force.getCutoffDistance();
-        auto parsed = parseEnergy(force);
-        energy = parsed.createCompiledExpression();
-        derivative = parsed.differentiate("r").createCompiledExpression();
-        expressions.registerExpression(energy);
-        expressions.registerExpression(derivative);
-        distanceIndex = expressions.getVariableIndex("r");
+        auto parsed = parseEnergy(force, useCpuVector);
+        auto radial = parsed.differentiate("r");
+        vector<string> names;
+        for (int i = 0; i < force.getNumPerParticleParameters(); i++)
+            names.push_back(force.getPerParticleParameterName(i));
+        if (useCpuVector) {
+            int width = mpiVectorWidth();
+            batch = make_unique<CpuCustomNonbondedVector>(parsed.createCompiledVectorExpression(width),
+                    radial.createCompiledVectorExpression(width), names, vector<string>());
+        }
+        else {
+            energy = parsed.createCompiledExpression();
+            derivative = radial.createCompiledExpression();
+            expressions.registerExpression(energy);
+            expressions.registerExpression(derivative);
+            distanceIndex = expressions.getVariableIndex("r");
+            for (const auto& name : names)
+                parameterIndices.emplace_back(expressions.getVariableIndex(name+"1"), expressions.getVariableIndex(name+"2"));
+        }
         for (int i = 0; i < force.getNumGlobalParameters(); i++) {
             auto name = force.getGlobalParameterName(i);
-            globals.emplace_back(name, expressions.getVariableIndex(name));
-        }
-        for (int i = 0; i < force.getNumPerParticleParameters(); i++) {
-            const auto& name = force.getPerParticleParameterName(i);
-            parameterIndices.emplace_back(expressions.getVariableIndex(name+"1"), expressions.getVariableIndex(name+"2"));
+            globals.emplace_back(name, useCpuVector ? -1 : expressions.getVariableIndex(name));
         }
         vector<double> values;
-        parameters.reserve(parameterIndices.size()*force.getNumParticles());
+        numParams = names.size();
+        if (useCpuVector)
+            vectorParameters.reserve(numParams*force.getNumParticles());
+        else
+            parameters.reserve(numParams*force.getNumParticles());
         for (int i = 0; i < force.getNumParticles(); i++) {
             force.getParticleParameters(i, values);
-            parameters.insert(parameters.end(), values.begin(), values.end());
+            if (useCpuVector)
+                vectorParameters.insert(vectorParameters.end(), values.begin(), values.end());
+            else
+                parameters.insert(parameters.end(), values.begin(), values.end());
         }
         for (int i = 0; i < force.getNumExclusions(); i++) {
             int a, b;
@@ -121,6 +148,15 @@ public:
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         auto& data = *static_cast<MpiCpuData*>(context.getPlatformData());
         MpiProfile::Timer timer(data.profile, MpiProfile::Nonbonded);
+        if (batch) {
+            for (const auto& global : globals)
+                batch->setGlobal(global.first, context.getParameter(global.first));
+            if (batch->rvec.size() == 8)
+                executeBatches<8>(data, includeForces, includeEnergy);
+            else
+                executeBatches<4>(data, includeForces, includeEnergy);
+            return 0;
+        }
         auto& list = *data.neighbors;
         for (const auto& global : globals)
             expressions.setVariable(global.second, context.getParameter(global.first));
@@ -163,6 +199,95 @@ public:
         throw OpenMMException("MpiCpu requires a new Context for per-particle parameter or table changes");
     }
 private:
+    // Exclusions are static, but local pair indices are only valid for one
+    // list generation. A masked-out term may skip any number of rebuilds.
+    void updateExclusions(const MpiCpuData& data) {
+        const auto& list = *data.neighbors;
+        const auto& pairs = list.getPairs();
+        excluded.clear();
+        if (!exclusions.empty())
+            for (size_t i = 0; i < pairs.size(); i++) {
+                const auto& p = pairs[i];
+                if (exclusions.count(pairKey(data.owned[p.first].id, list.secondId(data, p.second))))
+                    excluded.push_back(i);
+            }
+        excluded.push_back(pairs.size());
+        generation = data.diagnostics.builds;
+    }
+
+    template<int Width>
+    void executeBatches(MpiCpuData& data, bool includeForces, bool includeEnergy) {
+        if (generation != data.diagnostics.builds)
+            updateExclusions(data);
+        auto& list = *data.neighbors;
+        const auto& pairs = list.getPairs();
+        MpiNeighborList::Pair slots[Width];
+        Vec3 deltas[Width];
+        double radii[Width];
+        int used = 0;
+        double total = 0;
+        size_t evaluated = 0;
+        auto flush = [&] {
+            // Duplicate a valid lane so the tail never probes dummy table
+            // indices or a zero distance. Only scatter the actual pairs.
+            for (int lane = used; lane < Width; lane++) {
+                batch->rvec[lane] = batch->rvec[0];
+                for (size_t j = 0; j < numParams; j++) {
+                    batch->vecParticle1Params[j*Width+lane] = batch->vecParticle1Params[j*Width];
+                    batch->vecParticle2Params[j*Width+lane] = batch->vecParticle2Params[j*Width];
+                }
+            }
+            auto result = batch->evaluate(includeForces, includeEnergy);
+            for (int lane = 0; lane < used; lane++) {
+                if (includeEnergy)
+                    total += result.energy[lane];
+                if (includeForces) {
+                    Vec3 f = deltas[lane]*(result.derivative[lane]/radii[lane]);
+                    data.forces[slots[lane].first] += f;
+                    list.secondForce(data, slots[lane].second) -= f;
+                }
+            }
+            evaluated += used;
+            used = 0;
+        };
+        auto skip = excluded.begin();
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (i == *skip) {
+                ++skip;
+                continue;
+            }
+            const auto& p = pairs[i];
+            Vec3 delta = list.displacement(data, p);
+            double r2 = delta.dot(delta);
+            if (r2 >= cutoff*cutoff)
+                continue;
+            int a = data.owned[p.first].id, b = list.secondId(data, p.second);
+            if (data.recordPairs)
+                data.diagnostics.evaluated.push_back({index, a, b});
+            slots[used] = p;
+            deltas[used] = delta;
+            radii[used] = sqrt(r2);
+            batch->rvec[used] = float(radii[used]);
+            for (size_t j = 0; j < numParams; j++) {
+                batch->vecParticle1Params[j*Width+used] = vectorParameters[a*numParams+j];
+                batch->vecParticle2Params[j*Width+used] = vectorParameters[b*numParams+j];
+            }
+            if (++used == Width)
+                flush();
+        }
+        if (used)
+            flush();
+        data.potential += total;
+        if (data.profile.enabled)
+            data.profile.pairs += evaluated;
+    }
+
+    const bool useCpuVector;
+    size_t numParams;
+    unique_ptr<CpuCustomNonbondedVector> batch;
+    vector<float> vectorParameters;
+    int generation = -1;
+    vector<size_t> excluded;
     int index, distanceIndex;
     double cutoff;
     Lepton::CompiledExpression energy, derivative;
@@ -174,11 +299,11 @@ private:
 };
 }
 
-KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform) {
-    return new CustomKernel(platform);
+KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform, bool useCpuVector) {
+    return new CustomKernel(platform, useCpuVector);
 }
 
-array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const Vec3* box) {
+array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const Vec3* box, bool useCpuVector) {
     ForceFingerprint fingerprint;
     fingerprint.add(system.getNumForces());
     int topologyCount = 0;
@@ -247,6 +372,7 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
                                   "correction, interaction groups, computed values or parameter derivatives");
         double cutoff = force.getCutoffDistance();
         if (!isfinite(cutoff) || cutoff <= 0 || cutoff*cutoff == 0 || !isfinite(1.44*cutoff*cutoff) ||
+                (useCpuVector && cutoff > numeric_limits<float>::max()) ||
                 cutoff > 0.5*min({box[0][0], box[1][1], box[2][2]}))
             throw OpenMMException("Invalid CustomNonbondedForce cutoff");
         if (force.getNumParticles() != system.getNumParticles())
@@ -258,7 +384,8 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
         for (int i = 0; i < force.getNumGlobalParameters(); i++) {
             const auto& name = force.getGlobalParameterName(i);
             double value = force.getGlobalParameterDefaultValue(i);
-            if (!isfinite(value) || !variables.insert(name).second || defaults.emplace(name, value).first->second != value)
+            if (!isfinite(value) || (useCpuVector && abs(value) > numeric_limits<float>::max()) ||
+                    !variables.insert(name).second || defaults.emplace(name, value).first->second != value)
                 throw OpenMMException("Invalid or conflicting global parameter "+name);
             fingerprint.add(name);
             fingerprint.add(value);
@@ -271,9 +398,16 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
                 throw OpenMMException("Conflicting per-particle parameter "+name);
             fingerprint.add(name);
         }
-        auto parsed = parseEnergy(force, &fingerprint);
+        auto parsed = parseEnergy(force, useCpuVector, &fingerprint);
         checkVariables(parsed.getRootNode(), variables);
-        parsed.differentiate("r").optimize();
+        auto radial = parsed.differentiate("r");
+        if (useCpuVector) {
+            // Fail on every rank before any rank enters kernel initialization.
+            parsed.createCompiledVectorExpression(mpiVectorWidth());
+            radial.createCompiledVectorExpression(mpiVectorWidth());
+        }
+        else
+            radial.optimize();
         vector<double> values;
         for (int i = 0; i < system.getNumParticles(); i++) {
             force.getParticleParameters(i, values);
@@ -282,6 +416,8 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
             for (double value : values) {
                 if (!isfinite(value))
                     throw OpenMMException("Nonfinite CustomNonbondedForce parameter");
+                if (useCpuVector && abs(value) > numeric_limits<float>::max())
+                    throw OpenMMException("CustomNonbondedForce parameter exceeds CpuVector range");
                 fingerprint.add(value);
             }
         }

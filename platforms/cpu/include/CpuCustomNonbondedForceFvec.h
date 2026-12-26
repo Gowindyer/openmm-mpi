@@ -170,10 +170,11 @@ void CpuCustomNonbondedForceFvec<FVEC, BLOCK_SIZE>::calculateBlockIxnImpl(Thread
         const auto inverseR = rsqrt(r2);
         const auto r = r2*inverseR;
         r.store(data.rvec.data());
-        FVEC dEdR(data.forceVecExpression.evaluate());
+        auto result = data.evaluate(true, includeEnergy || useSwitch);
+        FVEC dEdR(result.derivative);
         FVEC energy;
         if (includeEnergy || useSwitch)
-            energy = FVEC(data.energyVecExpression.evaluate());
+            energy = FVEC(result.energy);
         if (useSwitch) {
             const auto t = blendZero((r-switchingDistance)*invSwitchingInterval, r>switchingDistance);
             const auto switchValue = 1+t*t*t*(-10.0f+t*(15.0f-t*6.0f));

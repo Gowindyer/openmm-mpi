@@ -4,10 +4,11 @@ Use this benchmark to compare OpenMM CPU thread counts and fixed-slab
 MpiCpu rank counts on the same host. Each MPI rank uses a single thread.
 Use the [POPC fixture instructions](../README.md#optional-openmicron-isolf-popc-validation)
 to prepare the pinned openMICRON input and configure the build with testing,
-CPU and MPI enabled. Use a Release build. The optional
-`BenchmarkMpiPopc_smoke` test exercises two ranks on a 2 × 2 tiling.
-It checks correctness and counters without imposing a speed threshold.
-See the [single-host measurements](RESULTS.md) for an example analysis.
+CPU and MPI enabled. Use a Release build. The two optional smoke tests
+exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
+check correctness and counters without imposing a speed threshold.
+See the [original measurements](RESULTS.md) and the
+[kernel comparison](PR8_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -22,15 +23,24 @@ cpu="$build/libOpenMMCPU.dylib"
 mpi="$build/libOpenMMMpiCpu.dylib"
 fixture="$build/mpi-popc"
 cmake --build "$build" --target BenchmarkMpiPopc TestMpiCpu --parallel 4
-ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^(BenchmarkMpiPopc_smoke|TestMpi.*)$'
+ctest --test-dir "$build" --output-on-failure --no-tests=error -R '^(BenchmarkMpiPopc.*smoke|TestMpi.*)$'
 
 mkdir -p "$build/runs"
+compare_kernels() {
+    ranks="$1"
+    label="$2"
+    shift 2
+    for kernel in Scalar CpuVector
+    do
+        mpiexec -n "$ranks" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+            "$@" 0 "$kernel" > "$build/runs/${label}_${ranks}_${kernel}.csv" || exit 1
+    done
+}
 for k in 4 10 22
 do
     for p in 1 2 4 8
     do
-        mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
-            "$k" 3 16 3 0 0 > "$build/runs/mpi${p}_k${k}.csv" || exit 1
+        compare_kernels "$p" "k$k" "$k" 3 16 3 0
         mpiexec -n 1 "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
             "$k" 3 16 3 0 "$p" > "$build/runs/cpu${p}_k${k}.csv" || exit 1
     done
@@ -38,14 +48,12 @@ done
 # Controlled translation across slab boundaries at fixed relative velocities.
 for p in 1 2 4 8
 do
-    mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
-        10 3 16 3 -2 0 > "$build/runs/drift${p}.csv" || exit 1
+    compare_kernels "$p" drift 10 3 16 3 -2
 done
 # Check whether the 4 vs 8 rank ordering persists over longer windows.
 for p in 4 8
 do
-    mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
-        10 8 128 3 0 0 > "$build/runs/long${p}.csv" || exit 1
+    compare_kernels "$p" long 10 8 128 3 0
 done
 python3 platforms/mpi_cpu/benchmarks/summarize.py \
     --output "$build/results" "$build"/runs/*.csv
@@ -53,9 +61,10 @@ python3 platforms/mpi_cpu/benchmarks/summarize.py \
 
 The positional arguments after the plugin paths and fixture directory are
 tiles per side, warmup steps, timed steps, repeats, initial x velocity in
-nm/ps, and CPU thread count. Zero threads selects MpiCpu. CPU requires
-a single process. Set the rank placement and thread affinity appropriate
-to the machine and record them when reporting results.
+nm/ps, and CPU thread count. Zero threads selects MpiCpu, which takes an
+optional final argument of `Scalar` (default) or `CpuVector`. CPU requires
+a single process and no final kernel argument. Set rank placement and
+thread affinity for the machine and record them when reporting results.
 
 ## Workload and checks
 
@@ -70,7 +79,8 @@ skin and the default cell scale. The 4, 10 and 22 grids give 10,240,
 
 Before timing, compare the initial energy divided by k² and **every**
 force component with the saved single-tile Reference totals. The absolute
-limits are 1e-6 kJ/mol and 1e-5 kJ/(mol nm) on MpiCpu. CPU uses 0.01
+limits are 1e-6 kJ/mol and 1e-5 kJ/(mol nm) for Scalar. CpuVector
+uses 0.005 kJ/mol and 0.005 kJ/(mol nm). CPU uses 0.01
 kJ/mol and 0.1 kJ/(mol nm) to allow for its single-precision pair path
 on a larger box. MpiCpu also requires exactly 19,596 × k² initial
 nonbonded interactions after exclusions. The rank logs contain the
@@ -99,7 +109,12 @@ and include multiple migration and rebuild events.
   particle count and validation fields. Profiling fields are zero on CPU.
 - `summary.csv` reports the median across repeats of the maximum rank
   wall time per step and its range. Speedup uses one rank or one CPU
-  thread of the same platform, workload, drift and step settings.
+  thread of the same kernel, workload, drift and step settings.
+  `vs_scalar` divides the Scalar median by the CpuVector median for
+  matching workloads and rank counts. A value above one favors CpuVector.
+  Logs without a kernel field are read as Scalar for MpiCpu and CPU for
+  native runs. Summarize separate sweeps into different directories to
+  avoid duplicate rank records.
   Phase fractions use summed rank seconds across all repeats divided
   by summed rank wall seconds. Imbalances are the median of the
   per-repeat maximum divided by the rank mean.

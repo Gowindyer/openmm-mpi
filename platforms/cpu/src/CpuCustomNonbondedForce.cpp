@@ -35,9 +35,10 @@ CpuCustomNonbondedForce::ThreadData::ThreadData(const CompiledExpression& energy
             const vector<string>& parameterNames, const std::vector<CompiledExpression> energyParamDerivExpressions,
             const vector<string>& computedValueNames, const vector<CompiledExpression> computedValueExpressions,
             vector<vector<double> >& atomComputedValues) :
-            energyExpression(energyExpression), energyVecExpression(energyVecExpression), forceExpression(forceExpression),
-            forceVecExpression(forceVecExpression), energyParamDerivExpressions(energyParamDerivExpressions),
-            computedValueExpressions(computedValueExpressions), atomComputedValues(atomComputedValues) {
+            CpuCustomNonbondedVector(energyVecExpression, forceVecExpression, parameterNames, computedValueNames),
+            energyExpression(energyExpression), forceExpression(forceExpression),
+            computedValueExpressions(computedValueExpressions), energyParamDerivExpressions(energyParamDerivExpressions),
+            atomComputedValues(atomComputedValues) {
     // Prepare for passing variables to expressions.
 
     map<string, double*> variableLocations;
@@ -61,27 +62,6 @@ CpuCustomNonbondedForce::ThreadData::ThreadData(const CompiledExpression& energy
         expression.setVariableLocations(variableLocations);
         expressionSet.registerExpression(expression);
     }
-
-    // Prepare for passing variables to vectorized expressions.
-
-    map<string, float*> vecVariableLocations;
-    int blockSize = getVectorWidth();
-    rvec.resize(blockSize);
-    vecParticle1Params.resize(blockSize*parameterNames.size());
-    vecParticle2Params.resize(blockSize*parameterNames.size());
-    vecParticle1Values.resize(blockSize*computedValueNames.size());
-    vecParticle2Values.resize(blockSize*computedValueNames.size());
-    vecVariableLocations["r"] = rvec.data();
-    for (int i = 0; i < parameterNames.size(); i++) {
-        vecVariableLocations[parameterNames[i]+"1"] = &vecParticle1Params[i*blockSize];
-        vecVariableLocations[parameterNames[i]+"2"] = &vecParticle2Params[i*blockSize];
-    }
-    for (int i = 0; i < computedValueNames.size(); i++) {
-        vecVariableLocations[computedValueNames[i]+"1"] = &vecParticle1Values[i*blockSize];
-        vecVariableLocations[computedValueNames[i]+"2"] = &vecParticle2Values[i*blockSize];
-    }
-    this->energyVecExpression.setVariableLocations(vecVariableLocations);
-    this->forceVecExpression.setVariableLocations(vecVariableLocations);
 
     // Prepare for passing variables to the computed value expressions.
 
@@ -215,26 +195,10 @@ void CpuCustomNonbondedForce::calculatePairIxn(int numberOfAtoms, float* posq, v
 
 void CpuCustomNonbondedForce::threadComputeForce(ThreadPool& threads, int threadIndex) {
     int numThreads = threads.getNumThreads();
-    int blockSize = getVectorWidth();
     ThreadData& data = *threadData[threadIndex];
     for (auto& param : *globalParameters) {
         data.expressionSet.setVariable(data.expressionSet.getVariableIndex(param.first), param.second);
-        try {
-            float* p = data.energyVecExpression.getVariablePointer(param.first);
-            for (int i = 0; i < blockSize; i++)
-                p[i] = param.second;
-        }
-        catch (...) {
-            // The expression doesn't use this parameter.
-        }
-        try {
-            float* p = data.forceVecExpression.getVariablePointer(param.first);
-            for (int i = 0; i < blockSize; i++)
-                p[i] = param.second;
-        }
-        catch (...) {
-            // The expression doesn't use this parameter.
-        }
+        data.setGlobal(param.first, param.second);
     }
 
     // Process computed values for this thread's subset of interactions.

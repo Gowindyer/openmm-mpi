@@ -82,7 +82,7 @@ struct MpiCpuData {
     std::string cellScale;
     MpiPairDiagnostics diagnostics;
     MpiProfile profile;
-    bool recordPairs = false;
+    bool recordPairs = false, useCpuVector = false;
 };
 
 KernelFactory* createMpiCpuKernelFactory();

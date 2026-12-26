@@ -1,7 +1,7 @@
 # Experimental MPI CPU platform
 
 `MpiCpu` advances one OpenMM trajectory across the ranks of
-`MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision, fixed
+`MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision by default, fixed
 x slabs, harmonic bonds and angles, and a local periodic neighbor list for a subset
 of `CustomNonbondedForce`.
 
@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 5 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 6 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -96,6 +96,31 @@ global arrays in particle ID order. The other ranks return empty arrays.
 All ranks participate in kinetic energy reduction. Root-only reporters
 must use an already gathered state.
 
+## Choosing the nonbonded kernel
+
+The default `NonbondedKernel=Scalar` evaluates pair expressions in double
+precision. To try mixed precision, construct the Context on **every** rank
+with the same property.
+
+```cpp
+Context context(system, integrator, Platform::getPlatformByName("MpiCpu"),
+                {{"NonbondedKernel", "CpuVector"}});
+```
+
+`CpuVector` shares the vector expression evaluator used by the native
+`CpuCustomNonbondedForce`. It passes four or eight independent pairs at a
+time to Lepton. Distances entering the expression, particle parameters,
+global parameters and expression outputs use float precision. Pair
+selection, periodic displacements, force projection, accumulation, MPI
+exchange, bonded terms and integration stay in double precision. The
+native CPU neighbor list and thread pool are never created by MpiCpu.
+
+The mixed precision option can change branches in expressions such as
+`step()` or the rounded index of a discrete table. Validate each model
+against Scalar before using it for production trajectories. A strictly
+double-precision cutoff cannot prevent rounding inside the expression.
+Invalid kernel names or inconsistent rank selections fail at preflight.
+
 ## Ownership and memory
 
 Before the first position assignment, each rank holds a block of global
@@ -154,6 +179,11 @@ only nonbonded groups skips the bonded path, and vice versa.
    The list is shared across terms. Refresh ghost coordinates on every
    force evaluation. Rebuild collectively after a position assignment,
    migration or displacement of at least half the skin on any rank.
+   For CpuVector each term caches the local indices of excluded pairs
+   until the next rebuild. On the first use after a rebuild it refreshes
+   these indices even if the term was skipped by an earlier group mask.
+   Each evaluation tests the current distances. The final partial batch
+   duplicates a valid lane and discards the padding before accumulation.
 4. Accumulate forces on both endpoints. Complete both selected reverse
    exchanges before the Verlet velocity and position updates. Migration
    follows integration. Reduce the potential energy once across all
@@ -182,6 +212,7 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | Fixture | Checks |
 | --- | --- |
 | 2 moving particles | A buffered pair enters the cutoff without a rebuild, half-skin invalidation, empty ranks and collective failure on singular forces |
+| 4 particles with two cutoffs | Distances that round to the same float on either side of the cutoff, tail lanes, cached exclusions after a group change, out-of-range globals |
 | 2 bonded particles | A stationary owner follows a partner migrating between remote ranks, including runs with more ranks than particles |
 | 3 particles with harmonic angles | Two remote ends, moving center, repeated and reversed entries, periodic and unwrapped arms, half-box ties, collinear and singular cases, inconsistent rank inputs |
 | 4 particles with harmonic bonds | Bond-only and mixed 12-step trajectories, a remote endpoint shared with angles beyond the halo, group masks, migration and coincident bond endpoints |
@@ -190,8 +221,9 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
 
-The trajectory uses tolerances of `1e-10` against Reference and `5e-5` against
-CPU, scaled by `max(1, abs(reference))`. Pair tracing is opt-in and local.
+The Lennard-Jones trajectory uses a tolerance of `1e-10` for Scalar against
+Reference and `5e-5` for comparisons involving CPU or CpuVector, scaled
+by `max(1, abs(reference))`. Pair tracing is opt-in and local.
 Only the tests gather the pair multiset for comparison. The cell-size sweep
 reports total ghost copies divided by total owned particles and maximum
 pair work divided by mean pair work. These metrics describe communication
@@ -221,13 +253,14 @@ custom nonbonded force with a 4 × 4 table and 896 exclusions in group 3.
 The fixture has no barostat or center-of-mass motion remover.
 
 Three frames, four rank counts, three cell scales and seven nonempty
-group selections give 252 static cases. Masks 2, 4 and 8 isolate each
+group selections give 252 static cases per kernel. Masks 2, 4 and 8 isolate each
 term. Masks 6, 10 and 12 use sums of two saved terms. Mask 14 uses the
 saved full-system energy and forces directly. The test checks each local
 bond and angle index, ownership, the set size of distinct remote endpoints
 and the global nonbonded pair multiset. Absolute error limits against the
 saved Reference data are 1e-6 kJ/mol for potential energy and 1e-5 kJ/(mol nm)
-per force component. The test checks this build's Reference platform and
+per force component. For CpuVector with group 3 selected, both absolute
+limits are 5e-3 in the respective units. The test checks this build's Reference platform and
 reports one-thread CPU errors separately. In the log, `bondGhosts` counts
 the shared bonded endpoints across ranks, `ownerBytes` measures the owner
 array per rank and `ownerUpdates` includes initial redistribution.
@@ -237,9 +270,10 @@ x velocities of −0.75 and 0.25 nm/ps on beads 152 and 603 respectively
 (zero-based IDs). All other velocities start at zero. The test verifies
 that an angle center changes owners in each multi-rank run. It compares
 the initial state and every step of a 12-step Verlet trajectory at 1 fs
-against independent Reference and one-thread CPU trajectories.
+against independent Reference and one-thread CPU trajectories. The mixed
+precision column applies whenever CPU or CpuVector participates.
 
-| Maximum absolute error allowed | Reference | CPU |
+| Maximum absolute error allowed | Scalar vs Reference | Mixed precision |
 | --- | ---: | ---: |
 | Potential energy (kJ/mol) | 1e-8 | 5e-3 |
 | Kinetic energy (kJ/mol) | 1e-9 | 1e-4 |
@@ -254,3 +288,4 @@ Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.
 The [tiled iSoLF benchmark](benchmarks/README.md) runs the same fixed-box
 workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
 payload counts and tests of interactions across tile boundaries.
+See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md).
