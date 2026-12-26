@@ -219,7 +219,8 @@ void run(int argc, char** argv, int rank, int ranks) {
              << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes,activeGhosts,haloPeers,haloIdBytes,haloMaskBytes,"
              << "snapshotExtraBytes,haloMessages,migrationWindows,overlapHalo,haloRefreshes,overlapSteps,"
              << "earlyCandidates,earlyPairs,haloWait_s,layout,loadBalance,balanceInterval,balanceChecks,rebalances,"
-             << "balanceMigrants,balance_s,balanceMigration_s,firstImbalance,firstPrediction,finalPairs,cutLeft,cutRight" << endl;
+             << "balanceMigrants,balance_s,balanceMigration_s,firstImbalance,firstPrediction,finalPairs,cutLeft,cutRight,"
+             << "balanceInputBytes" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
@@ -283,10 +284,10 @@ void run(int argc, char** argv, int rank, int ranks) {
             double right = d.cuts.empty() ? double(rank+1)/ranks : double(d.cuts[rank+1])/d.cuts.back();
             row.insert(row.end(), {double(p.balanceChecks), double(p.rebalances), double(p.balanceMigrants),
                        p.balanceSeconds, p.balanceMigrationSeconds, p.firstImbalance, p.firstPrediction,
-                       accumulate(d.workerPairs.begin(), d.workerPairs.end(), 0.0), left, right});
+                       accumulate(d.workerPairs.begin(), d.workerPairs.end(), 0.0), left, right, double(p.balanceInputBytes)});
         }
         else
-            row.insert(row.end(), 10, 0);
+            row.insert(row.end(), 11, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
         if (rank == 0)
@@ -295,7 +296,7 @@ void run(int argc, char** argv, int rank, int ranks) {
                      << "," << ranks << "," << workers << "," << drift << "," << warmup << "," << steps
                      << "," << repeat << "," << r << "," << energyError << "," << forceError << "," << endEnergy;
                 for (size_t i = 0; i < row.size(); i++) {
-                    if (i == row.size()-10)
+                    if (i == row.size()-11)
                         cout << "," << layout << "," << balance << "," << interval;
                     cout << "," << rows[r*row.size()+i];
                 }

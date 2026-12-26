@@ -61,7 +61,7 @@ void MpiNeighborList::route(const MpiCpuData& data, const Vec3& position, int in
     double x = fmod(position[0], length);
     if (x < 0)
         x += length;
-    double reach = (radius+0.5*skin)/length;
+    double reach = getSnapshotRadius()/length;
     auto slabAt = [&](double fraction) -> long long {
         if (!data.balance.active())
             return (long long) floor(fraction*data.size);

@@ -25,6 +25,7 @@ struct MpiProfile {
     double haloWait = 0;
     double balanceSeconds = 0, balanceMigrationSeconds = 0;
     std::uint64_t balanceChecks = 0, rebalances = 0, balanceMigrants = 0;
+    std::uint64_t balanceInputBytes = 0;
     double firstImbalance = 0, firstPrediction = 0;
     std::vector<std::uint64_t> workerPairs;
     std::uint64_t peakWorkerForceBytes = 0;

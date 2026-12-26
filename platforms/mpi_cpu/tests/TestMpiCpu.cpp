@@ -85,6 +85,7 @@ void testPreflight(Platform& platform) {
         reject("settings differ", [](auto&, auto& v, auto&) { v.setStepSize(0.002); });
         reject("settings differ", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "CpuVector"; });
         reject("settings differ", [](auto&, auto&, auto& p) { p["LoadBalance"] = "PairWork"; });
+        reject("settings differ", [](auto&, auto&, auto& p) { p["LoadBalance"] = "CommunicationAware"; });
         reject("settings differ", [](auto&, auto&, auto& p) { p["BalanceInterval"] = "1"; });
         reject("settings differ", [&](auto&, auto&, auto& p) {
             p["OverlapHalo"] = platform.getPropertyDefaultValue("OverlapHalo") == "true" ? "false" : "true";

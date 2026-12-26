@@ -40,7 +40,7 @@ def read(paths):
                     raise ValueError(f"Malformed CSV row in {path}")
                 defaults(row)
                 if (row["layout"] not in ("Sheet", "Cluster", "Even", "Seam", "Mixed")
-                        or row["loadBalance"] not in ("Off", "Particles", "PairWork")
+                        or row["loadBalance"] not in ("Off", "Particles", "PairWork", "CommunicationAware")
                         or int(row["balanceInterval"]) < 1
                         or (row["loadBalance"] != "Off" and
                             (row["platform"] != "MpiCpu" or "balanceChecks" not in row))):
@@ -92,6 +92,11 @@ def summarize(key, repeats, phases):
             checks = (steps+warmup)//interval-warmup//interval
             if ranks == 1 or config["loadBalance"] == "Off":
                 checks = 0
+            if "balanceInputBytes" in rows[0]:
+                bins = 128*ranks
+                elements = 3*bins+1 if config["loadBalance"] == "CommunicationAware" else bins
+                if any(r["balanceInputBytes"] != checks*8*elements for r in rows):
+                    raise ValueError(f"Invalid histogram payload in {key}")
             if (any(r["balanceChecks"] != checks or not 0 <= r["rebalances"] <= checks
                     or r["cutLeft"] >= r["cutRight"] or not 0 <= r["balanceMigrants"] <= r["migrants"]
                     or min(r["balance_s"], r["balanceMigration_s"], r["finalPairs"]) < 0 for r in rows)
@@ -149,6 +154,8 @@ def summarize(key, repeats, phases):
     if mpi:
         result["mpi_ghost_mean_ms"] = 1000*total("mpiGhost_s")/len(all_rows)/steps
         if "balanceChecks" in all_rows[0]:
+            if "balanceInputBytes" in all_rows[0]:
+                result["balance_input_bytes_rank_step"] = total("balanceInputBytes")/len(all_rows)/steps
             result.update(balance_checks=total("balanceChecks")/len(all_rows),
                           rebalances=total("rebalances")/len(all_rows),
                           balance_migrants=total("balanceMigrants")/len(windows),
@@ -243,11 +250,13 @@ def main():
     def fixed_key(row):
         return tuple(row[field] for field in CONFIG if field != "loadBalance")
 
-    baselines, scalar, pure_mpi, native, fixed = {}, {}, {}, {}, {}
+    baselines, scalar, pure_mpi, native, fixed, pair_work = {}, {}, {}, {}, {}, {}
     for row in summaries:
         workload = workload_key(row)
         if row["loadBalance"] == "Off":
             fixed[fixed_key(row)] = row["ms_step"]
+        if row["loadBalance"] == "PairWork":
+            pair_work[fixed_key(row)] = row["ms_step"]
         row["total_threads"] = int(row["ranks"])*int(row["threads"])
         if row["ranks"] == row["threads"] == "1":
             baselines[row["kernel"], workload] = row["ms_step"]
@@ -261,6 +270,8 @@ def main():
         workload = workload_key(row)
         if row["loadBalance"] != "Off" and fixed_key(row) in fixed:
             row["vs_fixed"] = fixed[fixed_key(row)]/row["ms_step"]
+        if row["loadBalance"] == "CommunicationAware" and fixed_key(row) in pair_work:
+            row["vs_pair_work"] = pair_work[fixed_key(row)]/row["ms_step"]
         baseline = baselines.get((row["kernel"], workload))
         if baseline:
             row["speedup"] = baseline/row["ms_step"]

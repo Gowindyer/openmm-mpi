@@ -10,8 +10,9 @@ exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
 See the [original measurements](RESULTS.md), [kernel comparison](PR8_RESULTS.md),
 [migration comparison](PR9_RESULTS.md), [hybrid measurements](PR10_RESULTS.md),
-[sparse exchange measurements](PR11_RESULTS.md), [overlap results](PR12_RESULTS.md)
-and [dynamic domain results](PR13_RESULTS.md).
+[sparse exchange measurements](PR11_RESULTS.md), [overlap results](PR12_RESULTS.md),
+the [dynamic domain results](PR13_RESULTS.md) and the
+[communication-aware comparison](PR14_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -276,6 +277,37 @@ steps. Both overlap existing phase totals. Their summary values are mean
 milliseconds per rank per window. Subsequent list rebuilds appear in the
 usual phases. `vs_fixed` divides the matched `Off` median by the dynamic
 median for the same interval, layout, kernel, ranks and thread count.
+
+### Communication-aware comparison
+
+Use the [dynamic domain sweep](#dynamic-domains) with a new output
+directory, for example `out="$build/communication-aware"`. Keep the same
+nine cases, three warmup steps, 32 or 64 timed steps, eight compute
+threads and interval of eight. Replace the trial loop header and order
+selection with the following lines, keeping the inner launch, trial
+renumbering and summary commands unchanged.
+
+```sh
+    for trial in 0 1 2 3
+    do
+        case "$trial" in
+            0|3) order="PairWork CommunicationAware" ;;
+            1|2) order="CommunicationAware PairWork" ;;
+        esac
+```
+
+`vs_pair_work` divides the matched PairWork median by the
+CommunicationAware median. Values above one favor the new policy.
+`balanceInputBytes` reports one rank's total histogram input to
+`MPI_Allreduce` across the window. The summary divides it by the
+number of timed steps and averages over ranks and repeats as
+`balance_input_bytes_rank_step`. This measures logical input size.
+The actual bytes on the network depend on the collective algorithm.
+Keep it separate from the coordinate and force payload in
+`vector_bytes_step`, summed over ranks, which excludes collective inputs,
+migration records, masks and IDs. `mpi_mean_ms` includes synchronization
+and waiting. For the model and limits see
+[communication-aware cuts](../README.md#communication-aware-cuts).
 
 ## Workload and checks
 

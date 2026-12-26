@@ -116,7 +116,7 @@ public:
             throw OpenMMException("Nonfinite MpiCpu particle state");
         // All reverse transfers and integration are complete. Commit new
         // cuts before the single migration to the final owner.
-        bool changed = data.balance.update(data);
+        bool changed = data.balance.update(data, dt);
         double start = changed && data.profile.enabled ? MPI_Wtime() : 0;
         auto migrants = data.profile.migrants;
         data.migrate();
@@ -165,7 +165,7 @@ public:
         if (mismatch)
             throw OpenMMException("MpiCpu force requests or global parameters differ across ranks, are nonfinite or exceed kernel range");
         data.potential = 0;
-        data.balance.beginForce(data);
+        data.balance.beginForce(data, (groups & data.neighborGroups) != 0);
         data.workerFailed = false;
         data.clearWorkerForces = includeForces;
         fill(data.diagnostics.workerPairs.begin(), data.diagnostics.workerPairs.end(), 0);

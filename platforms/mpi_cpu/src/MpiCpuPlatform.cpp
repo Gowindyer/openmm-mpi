@@ -54,7 +54,7 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 11;
+constexpr int compatibilityVersion = 12;
 
 int parseThreads(const string& value) {
     int n = 0;
@@ -68,7 +68,7 @@ const char* issueMessages[] = {"", "empty System", "constraints are unsupported"
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
     "invalid platform properties (CellScale must be 0.5, 1 or 2, NonbondedKernel must be Scalar or CpuVector, "
     "OverlapHalo must be true or false, Threads must be a positive integer up to the host logical processor count, "
-    "LoadBalance must be Off, Particles or PairWork and BalanceInterval must be a positive integer)",
+    "LoadBalance must be Off, Particles, PairWork or CommunicationAware and BalanceInterval must be a positive integer)",
     "expected VerletIntegrator", "expected a finite positive step size",
     "integrator already bound to a different Context"};
 
@@ -124,7 +124,8 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     size_t known = properties.count("CellScale")+properties.count("NonbondedKernel")+properties.count("Threads")+
                    properties.count("OverlapHalo")+properties.count("LoadBalance")+properties.count("BalanceInterval");
     bool invalid = threads == 0 || properties.size() != known || (overlap != "true" && overlap != "false") ||
-                   interval == 0 || (balance != "Off" && balance != "Particles" && balance != "PairWork") ||
+                   interval == 0 || (balance != "Off" && balance != "Particles" && balance != "PairWork" &&
+                                     balance != "CommunicationAware") ||
                    MpiCpuData::parseCellScale(scale) == 0 || (kernel != "Scalar" && kernel != "CpuVector");
     int local[] = {checkLocal(system, integrator, box, invalid, integratorInUse),
                    compatibilityVersion, -compatibilityVersion, system.getNumParticles(), -system.getNumParticles()};
@@ -164,7 +165,8 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     double settings[] = {box[0][0], box[1][1], box[2][2], integrator.getStepSize(),
                          integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups()),
                          MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector"), double(threads), double(overlap == "true"),
-                         double(balance == "Particles"), double(balance == "PairWork"), double(interval)};
+                         double(balance == "Particles"), double(balance == "PairWork"),
+                         double(balance == "CommunicationAware"), double(interval)};
     double reference[1024];
     copy(begin(settings), end(settings), reference);
     MPI_Bcast(reference, (int) std::size(settings), MPI_DOUBLE, 0, MPI_COMM_WORLD);

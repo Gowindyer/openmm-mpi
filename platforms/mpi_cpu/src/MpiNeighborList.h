@@ -36,6 +36,8 @@ public:
     const std::vector<Pair>& getPairs() const { return pairs; }
     size_t getNumSlots() const { return ids.size(); }
     size_t getGeneration() const { return generation; }
+    double getListRadius() const { return radius; }
+    double getSnapshotRadius() const { return radius+0.5*skin; }
     // Carry cached exclusions across a repair. Return the start of the new rows.
     size_t remapExclusions(size_t previous, std::vector<size_t>& excluded) const;
     int secondId(int index) const { return ids[index]; }

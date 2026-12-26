@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 11 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 12 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -213,11 +213,12 @@ All ranks must select the same Context properties. For example, use
 `{{"Threads", "2"}, {"LoadBalance", "PairWork"}, {"BalanceInterval", "100"}}`
 to run two nonbonded workers per rank and sample every 100 Verlet steps.
 
-| LoadBalance | Weight assigned to each particle |
+| LoadBalance | Partition policy |
 | --- | --- |
 | `Off` (default) | Equal-width domains throughout, no balance collectives |
 | `Particles` | One per particle |
 | `PairWork` | One per particle plus one per evaluated pair, bond or angle anchored there |
+| `CommunicationAware` | Refine the PairWork proposal using estimated halo, migration and search costs |
 
 [CGDYN, Fig. 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC11032353/#Fig1)
 motivates recursive particle-count partitioning. Here the partition is limited
@@ -246,11 +247,59 @@ evaluation rebuilds the halo stencil, routes, pairs and exclusion caches.
 Slabs thinner than the halo can have several peers on either side.
 
 Each check uses a histogram reduction and a decision broadcast. Additional
-storage scales as the rank count plus, for `PairWork`, one 64-bit counter
+storage scales as the rank count plus, for either work-based mode, one 64-bit counter
 per owned particle per worker. Very frequent changes can cost more than
 the saved computation. A single bin cannot be split. Compare against
 `Off` and `Particles` on your workload using the
 [dynamic domain benchmark](benchmarks/PR13_RESULTS.md).
+
+### Communication-aware cuts
+
+Select `{"LoadBalance", "CommunicationAware"}` on every rank. The default
+remains `Off`. The new mode uses the same force ownership, sampling cadence
+and two collective calls per check as `PairWork`. With B = 128 × ranks it
+reduces 3B + 1 unsigned 64-bit values instead of B. The extra values count
+particles per bin, expected crossings per bin boundary, and buffered pairs
+in the current neighbor list. The reduction carries no particle IDs or
+coordinates. Only rank zero searches for cuts.
+
+The estimator uses the following score per rank in heuristic work units.
+The coefficients are initial estimates for comparing proposals on the
+same system. They are independent of profiling and hardware timings.
+
+```text
+steady = work + 2 × ghost slots + 3 × vector bytes / 8 + 64 × crossings
+change = (12 × moved records + rebuild) / BalanceInterval
+rebuild = 6 × owned particles + 0.75 × estimated buffered pairs
+```
+
+- The existing partition pays only the steady cost. Candidate partitions
+  also pay for changing owners and rebuilding once. Work is the sampled
+  `PairWork` weight. Estimated buffered pairs use the global ratio of
+  current candidates to sampled work, scaled by each proposed domain's work.
+  Unselected nonbonded groups incur no list or cutoff-halo costs.
+- Count particles outside each slab in two periodic strips, rounding each
+  width up to whole bins and counting overlapping strips only once. Use
+  cutoff + 1.5 skins for snapshot slots and cutoff + one skin for potential
+  active partners. Each potential partner exchanges a position and a
+  returned force (48 bytes). The score charges for packing, transferring
+  and unpacking each word. Actual active lists may be smaller. The model
+  excludes separate bonded routes, network latency and MPI wait time.
+- Moved records count incoming and outgoing particles relative to the
+  current cuts at the same post-integration positions. For a repair risk
+  estimate, extrapolate each x velocity over eight check intervals capped
+  at 64 steps and one box length. Count crossed boundaries using a periodic
+  difference array. This forecast never changes the physical trajectory.
+- Sweep internal boundaries once in each direction. At each boundary,
+  evaluate up to 128 bins either side, keeping adjacent slabs nonempty.
+  Require a 3% reduction in the larger of the two predicted scores before
+  moving away from the work-based cut. Retain the existing partition unless
+  the largest full score falls by at least 5% and the original 10% peak
+  work improvement guard also passes.
+
+Avoiding a cut can preserve imbalance and increase time waiting in MPI.
+Compare [time, payloads and repair counts](benchmarks/PR14_RESULTS.md)
+before choosing a mode for a production workload.
 
 ## Bonded communication
 
@@ -391,6 +440,7 @@ traces must agree with both worker counts and exhaustive enumeration.
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | Equal counts with one dense region | Check sampled weight against actual pair ownership after moving cuts, including an exclusion |
+| Communication-aware cuts | Compare halo sizes and Reference states, vary drift direction and migration lifetime, and mask a large excluded list to isolate rebuild cost |
 | Translating cluster with bonds and angles | Compare forces and trajectories with Reference through repeated cuts, repair, empty ranks and periodic migration |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
 
@@ -467,5 +517,6 @@ See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md),
 the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md),
 the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md),
 the [sparse exchange comparison](benchmarks/PR11_RESULTS.md),
-the [overlap comparison](benchmarks/PR12_RESULTS.md)
-and the [dynamic domain comparison](benchmarks/PR13_RESULTS.md).
+the [overlap comparison](benchmarks/PR12_RESULTS.md),
+the [dynamic domain comparison](benchmarks/PR13_RESULTS.md)
+and the [communication-aware comparison](benchmarks/PR14_RESULTS.md).
