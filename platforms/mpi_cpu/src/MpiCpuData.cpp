@@ -189,7 +189,7 @@ void MpiCpuData::migrate() {
         bonded->updateOwners(*this, recv);
     if (outgoing || incoming) {
         if (neighbors)
-            neighbors->invalidate();
+            neighbors->ownershipChanged();
         // Release the old allocation even if a previously dense rank becomes empty.
         vector<Particle> updated;
         updated.reserve(owned.size()-outgoing+incoming);

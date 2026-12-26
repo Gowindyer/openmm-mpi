@@ -15,7 +15,8 @@ class MpiNeighborList;
 class MpiBonded;
 
 struct MpiPairDiagnostics {
-    int ghosts = 0, builds = 0;
+    int ghosts = 0, builds = 0, repairs = 0;
+    size_t searchedRows = 0;
     size_t candidates = 0;
     // Force index, lower global ID, higher global ID. Only collected on request.
     std::vector<std::array<int, 3>> evaluated;

@@ -149,18 +149,21 @@ void run(int argc, char** argv, int rank, int ranks) {
         cout << "platform,kernel,tiles,particles,ranks,threads,drift,warmup,steps,repeat,rank,initialEnergyErrorPerTile,initialForceError,"
              << "finalEnergyPerTile,wall_s,owned,ghosts,bondGhosts,candidates,builds,bondBuilds,pairs,migrants,ghostBytes,reverseBytes,calls,"
              << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
-             << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s" << endl;
+             << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
         context.setPositions(positions);
         context.setVelocities(velocities);
         verlet.step(warmup);
-        int builds = 0, bondBuilds = 0;
+        int builds = 0, bondBuilds = 0, repairs = 0;
+        size_t searchedRows = 0;
         if (!threads) {
             const auto& d = mpi.getPairDiagnostics(context);
             builds = d.builds;
             bondBuilds = d.bondBuilds;
+            repairs = d.repairs;
+            searchedRows = d.searchedRows;
             mpi.startProfiling(context);
         }
         MPI_Barrier(MPI_COMM_WORLD);
@@ -184,6 +187,13 @@ void run(int argc, char** argv, int rank, int ranks) {
             row.resize(12, 0);
         }
         row.insert(row.end(), p.seconds.begin(), p.seconds.end());
+        if (!threads) {
+            const auto& d = mpi.getPairDiagnostics(context);
+            row.insert(row.end(), {double(d.repairs-repairs), double(d.searchedRows-searchedRows),
+                                   double(p.referenceVectors*sizeof(Vec3))});
+        }
+        else
+            row.insert(row.end(), 3, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
         double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);

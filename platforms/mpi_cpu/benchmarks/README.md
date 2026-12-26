@@ -7,8 +7,8 @@ to prepare the pinned openMICRON input and configure the build with testing,
 CPU and MPI enabled. Use a Release build. The two optional smoke tests
 exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
-See the [original measurements](RESULTS.md) and the
-[kernel comparison](PR8_RESULTS.md).
+See the [original measurements](RESULTS.md), the [kernel comparison](PR8_RESULTS.md)
+and the [migration comparison](PR9_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -65,6 +65,26 @@ nm/ps, and CPU thread count. Zero threads selects MpiCpu, which takes an
 optional final argument of `Scalar` (default) or `CpuVector`. CPU requires
 a single process and no final kernel argument. Set rank placement and
 thread affinity for the machine and record them when reporting results.
+
+For a before/after comparison, keep each revision's logs in a separate
+directory. Run the same workload on both builds. The following example
+also works with original PR8 rank logs.
+
+```sh
+python3 platforms/mpi_cpu/benchmarks/summarize.py \
+    --output "$build/before" "$build"/runs-before/*.csv
+python3 platforms/mpi_cpu/benchmarks/summarize.py \
+    --baseline "$build/before/summary.csv" --output "$build/after" "$build"/runs-after/*.csv
+```
+
+`vs_baseline` is the earlier median divided by the new median. The script
+requires the same platform, kernel, tiling, particle count, rank count,
+thread count, drift, warmup and step count for every compared row.
+The extra sustained-drift case in the PR9 report uses four ranks and
+arguments `4 8 128 3 -2 0 Scalar` or `4 8 128 3 -2 0 CpuVector`.
+To check which migrations bookend the eight-rank drift window, time
+one step with `10 2 1 1 -2 0 CpuVector` and `10 18 1 1 -2 0 CpuVector`.
+Sum the `migrants` field over ranks for steps 3 and 19 respectively.
 
 ## Workload and checks
 
@@ -125,17 +145,30 @@ and include multiple migration and rebuild events.
   different rank.
 - `nonbonded` covers candidate traversal, exclusions, distance and cutoff
   checks, expression evaluation and force accumulation. `bonded` covers
-  bonds and angles. `neighbors` builds local buffered pairs. `routes`
+  bonds and angles. `neighbors` covers the local search, snapshot lookup
+  and pair remapping. `routes`
   builds communication maps. `ghost`, `reverse`, `integrate` and `migrate`
   measure local work with nested MPI calls subtracted. `other` is the
   residual wall time, including dispatch and buffer initialization.
 - `mpi` sums blocking calls in the Verlet path. Its five components cover
-  request and validity checks, route construction, coordinate exchange,
+  request and validity checks, route construction (including the extra
+  exchange of build coordinates on repair), current coordinate exchange,
   force return and migration including the owner directory. These times
   include waiting for slower ranks. They cannot isolate network latency
   or establish inter-node bandwidth.
 - `vector_bytes_step` sums the sent position and force vectors over all
   ranks per step, including both bonded and cutoff paths. It excludes
-  IDs, migration records, control messages and protocol overhead.
+  build coordinates, IDs, migration records, control messages and protocol
+  overhead. `reference_bytes_step` separately reports build coordinates.
   `ghost_owned` counts cutoff ghost copies per owned bead.
-  `builds_per_window` and `bond_builds_per_window` are per-rank averages.
+  `builds_per_window`, `repairs_per_window` and `bond_builds_per_window`
+  are per-rank averages for full searches, nonbonded route repairs and
+  bonded route refreshes. `searched_rows_per_window` sums the number
+  of lower-ID particles searched across ranks, including empty rows.
+  A repair still updates routes and can remap many pairs. Search counts
+  alone do not measure total work.
+- Migration occurs after the force calculation. A crossing in the last
+  measured step can trigger a repair outside the window. Conversely, a
+  warmup crossing can trigger a repair in the first measured step.
+  For PR7 and PR8 logs, the summarizer infers all particles were searched
+  on every full build and sets repair counters to zero.

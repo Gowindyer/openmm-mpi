@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 6 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 7 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -165,7 +165,7 @@ only nonbonded groups skips the bonded path, and vice versa.
 
 ## Halo, neighbor list and forces
 
-1. Set the skin to 20% of the largest cutoff. At a rebuild, send each owned
+1. Set the skin to 20% of the largest cutoff. At a full build, send each owned
    particle's ID and coordinates to every other slab within the largest
    cutoff plus skin, including periodic images. A destination receives each
    particle at most once. Multiple slabs may fit within the halo.
@@ -173,21 +173,52 @@ only nonbonded groups skips the bonded path, and vice versa.
    `CellScale` property accepts `"0.5"`, `"1"` (default) or `"2"` and scales
    the target cell width relative to the halo radius. Actual cells tile
    the box exactly. Search enough layers on each axis and visit each
-   periodic cell at most once.
+   periodic cell at most once. Save the unwrapped build coordinates and
+   global IDs of both owned particles and ghosts.
 3. Only the owner of the lower global ID lists a pair. Each selected term
    independently applies exclusions and its strict minimum-image cutoff.
    The list is shared across terms. Refresh ghost coordinates on every
-   force evaluation. Rebuild collectively after a position assignment,
-   migration or displacement of at least half the skin on any rank.
-   For CpuVector each term caches the local indices of excluded pairs
-   until the next rebuild. On the first use after a rebuild it refreshes
-   these indices even if the term was skipped by an earlier group mask.
-   Each evaluation tests the current distances. The final partial batch
-   duplicates a valid lane and discards the padding before accumulation.
+   selected nonbonded evaluation and test current distances. CpuVector
+   duplicates a valid lane in a partial batch and discards the padding
+   before accumulation.
 4. Accumulate forces on both endpoints. Complete both selected reverse
    exchanges before the Verlet velocity and position updates. Migration
    follows integration. Reduce the potential energy once across all
    selected terms only on request.
+
+### Reusing pairs after migration
+
+Particle ownership still changes immediately after integration. At the
+next selected nonbonded evaluation, one collective chooses the strongest
+action requested by any rank.
+
+* **Reuse** keeps the current list and routes if no ownership changed and
+  all particles remain within half the skin of their build coordinates.
+* **Repair** refreshes routes on all ranks after a short crossing. The new
+  owner recovers the original build coordinates by global ID from its
+  owned and ghost snapshot. Each rank remaps retained pairs to current
+  slots, drops rows for departed anchors and searches only the newly
+  owned anchors. A row contains all buffered pairs with a given lower ID.
+  Ranks with new anchors bin the local snapshot again. A missing partner
+  during remapping triggers a local search of all rows at that snapshot.
+* **Rebuild** searches every owned row on all ranks after a position
+  assignment, a missing arrival in the snapshot or a displacement of at
+  least half the skin. Only a full build resets the displacement origin.
+
+Let `R = maxCutoff + skin`. At a repair, the original coordinate of any
+current anchor lies less than half a skin outside its current slab. Sending
+partners by **build coordinate** to slabs within `R + skin/2` covers the
+entire original search sphere. Ranks exchange these build coordinates
+once for the repair and then exchange current coordinates for evaluation.
+All retained and new rows thus refer to the same time. With both particles
+moving less than half the skin, any pair now within cutoff was within
+`R` at the build. This bound also applies through repeated crossings.
+
+Scalar and CpuVector cache sorted candidate indices for each force's
+exclusions. Compaction records contiguous retained ranges. A force with
+the immediately preceding cache remaps its excluded indices through those
+ranges and checks only appended pairs. A full build or a force that
+missed multiple generations refreshes its cache over the whole local list.
 
 The local state contains owned records, forces, ghost data, communication
 routes and buffered pairs. The `System`, static parameter tables and
@@ -212,11 +243,13 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | Fixture | Checks |
 | --- | --- |
 | 2 moving particles | A buffered pair enters the cutoff without a rebuild, half-skin invalidation, empty ranks and collective failure on singular forces |
+| 2 particles on 3 or 4 ranks | A stationary lower-ID owner returns force to a remote partner crossing twice between two other slabs |
 | 4 particles with two cutoffs | Distances that round to the same float on either side of the cutoff, tail lanes, cached exclusions after a group change, out-of-range globals |
 | 2 bonded particles | A stationary owner follows a partner migrating between remote ranks, including runs with more ranks than particles |
 | 3 particles with harmonic angles | Two remote ends, moving center, repeated and reversed entries, periodic and unwrapped arms, half-box ties, collinear and singular cases, inconsistent rank inputs |
 | 4 particles with harmonic bonds | Bond-only and mixed 12-step trajectories, a remote endpoint shared with angles beyond the halo, group masks, migration and coincident bond endpoints |
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
+| 10 particles with three crossings | New and retained rows, a masked term across repairs, exact search counts, cumulative displacement and a large jump against Reference |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
@@ -268,7 +301,8 @@ array per rank and `ownerUpdates` includes initial redistribution.
 At the default cell scale, a separate run starts from the input frame with
 x velocities of −0.75 and 0.25 nm/ps on beads 152 and 603 respectively
 (zero-based IDs). All other velocities start at zero. The test verifies
-that an angle center changes owners in each multi-rank run. It compares
+that an angle center changes owners in each multi-rank run, bonded routes
+refresh and the nonbonded list keeps its original build. It compares
 the initial state and every step of a 12-step Verlet trajectory at 1 fs
 against independent Reference and one-thread CPU trajectories. The mixed
 precision column applies whenever CPU or CpuVector participates.
@@ -288,4 +322,5 @@ Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.
 The [tiled iSoLF benchmark](benchmarks/README.md) runs the same fixed-box
 workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
 payload counts and tests of interactions across tile boundaries.
-See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md).
+See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md)
+and the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md).

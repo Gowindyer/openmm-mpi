@@ -148,6 +148,9 @@ public:
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         auto& data = *static_cast<MpiCpuData*>(context.getPlatformData());
         MpiProfile::Timer timer(data.profile, MpiProfile::Nonbonded);
+        auto& list = *data.neighbors;
+        if (generation != list.getGeneration())
+            updateExclusions(data);
         if (batch) {
             for (const auto& global : globals)
                 batch->setGlobal(global.first, context.getParameter(global.first));
@@ -157,20 +160,24 @@ public:
                 executeBatches<4>(data, includeForces, includeEnergy);
             return 0;
         }
-        auto& list = *data.neighbors;
         for (const auto& global : globals)
             expressions.setVariable(global.second, context.getParameter(global.first));
         double total = 0;
         size_t evaluated = 0;
-        for (const auto& pair : list.getPairs()) {
-            int a = data.owned[pair.first].id;
-            int b = list.secondId(data, pair.second);
-            if (exclusions.count(pairKey(a, b)))
+        const auto& pairs = list.getPairs();
+        auto skip = excluded.begin();
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (i == *skip) {
+                ++skip;
                 continue;
+            }
+            const auto& pair = pairs[i];
             Vec3 delta = list.displacement(data, pair);
             double r2 = delta.dot(delta);
             if (r2 >= cutoff*cutoff)
                 continue;
+            int a = data.owned[pair.first].id;
+            int b = list.secondId(pair.second);
             evaluated++;
             if (data.recordPairs)
                 data.diagnostics.evaluated.push_back({index, a, b});
@@ -199,26 +206,24 @@ public:
         throw OpenMMException("MpiCpu requires a new Context for per-particle parameter or table changes");
     }
 private:
-    // Exclusions are static, but local pair indices are only valid for one
-    // list generation. A masked-out term may skip any number of rebuilds.
+    // Both precisions share the same sorted indices and end sentinel.
+    // Retained rows preserve pair IDs even when their local slots change.
     void updateExclusions(const MpiCpuData& data) {
         const auto& list = *data.neighbors;
         const auto& pairs = list.getPairs();
-        excluded.clear();
+        size_t first = list.remapExclusions(generation, excluded);
         if (!exclusions.empty())
-            for (size_t i = 0; i < pairs.size(); i++) {
+            for (size_t i = first; i < pairs.size(); i++) {
                 const auto& p = pairs[i];
-                if (exclusions.count(pairKey(data.owned[p.first].id, list.secondId(data, p.second))))
+                if (exclusions.count(pairKey(data.owned[p.first].id, list.secondId(p.second))))
                     excluded.push_back(i);
             }
         excluded.push_back(pairs.size());
-        generation = data.diagnostics.builds;
+        generation = list.getGeneration();
     }
 
     template<int Width>
     void executeBatches(MpiCpuData& data, bool includeForces, bool includeEnergy) {
-        if (generation != data.diagnostics.builds)
-            updateExclusions(data);
         auto& list = *data.neighbors;
         const auto& pairs = list.getPairs();
         MpiNeighborList::Pair slots[Width];
@@ -261,7 +266,7 @@ private:
             double r2 = delta.dot(delta);
             if (r2 >= cutoff*cutoff)
                 continue;
-            int a = data.owned[p.first].id, b = list.secondId(data, p.second);
+            int a = data.owned[p.first].id, b = list.secondId(p.second);
             if (data.recordPairs)
                 data.diagnostics.evaluated.push_back({index, a, b});
             slots[used] = p;
@@ -286,7 +291,7 @@ private:
     size_t numParams;
     unique_ptr<CpuCustomNonbondedVector> batch;
     vector<float> vectorParameters;
-    int generation = -1;
+    size_t generation = 0;
     vector<size_t> excluded;
     int index, distanceIndex;
     double cutoff;

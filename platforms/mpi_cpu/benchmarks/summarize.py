@@ -40,6 +40,10 @@ def read(paths):
                 if rank in ranks:
                     raise ValueError(f"Duplicate rank {rank} in {key}, repeat {repeat}")
                 values = {k: float(v) for k, v in row.items() if k not in ("platform", "kernel")}
+                # PR7 and PR8 searched all owned rows on a rebuild. Ownership
+                # can change within a window, so infer that total globally.
+                values.setdefault("repairs", 0)
+                values.setdefault("referenceBytes", 0)
                 if not all(map(math.isfinite, values.values())) or values["wall_s"] <= 0:
                     raise ValueError(f"Invalid measurement in {path}")
                 values["mpi_s"] = sum(values[k+"_s"] for k in MPI)
@@ -69,6 +73,8 @@ def summarize(key, repeats, phases):
             raise ValueError(f"Forward/reverse payload mismatch in {key}")
         if mpi and (any(row["calls"] <= 0 for row in rows) or sum(row["pairs"] for row in rows) <= 0):
             raise ValueError(f"Missing MPI counters in {key}")
+        if mpi and any(len({row[field] for row in rows}) != 1 for field in ("builds", "repairs")):
+            raise ValueError(f"Inconsistent list decisions in {key}")
         windows.append(rows)
         walls.append(max(row["wall_s"] for row in rows)*1000/steps)
         if mpi:
@@ -93,11 +99,15 @@ def summarize(key, repeats, phases):
     if mpi:
         for field in (*LOCAL, *MPI, "mpi", "other"):
             result[field+"_pct"] = 100*total(field+"_s")/total("wall_s")
+        builds = total("builds")/len(all_rows)
+        searched = total("searchedRows")/len(windows) if "searchedRows" in all_rows[0] else builds*int(config["particles"])
         result.update(pairs_per_step=total("pairs")/steps/len(windows), pair_max_mean=imbalance("pairs"),
                       nonbonded_max_mean=imbalance("nonbonded_s"), owned_max_mean=imbalance("owned"),
                       ghost_owned=total("ghosts")/total("owned"),
                       vector_bytes_step=(total("ghostBytes")+total("reverseBytes"))/steps/len(windows),
-                      migrations_per_window=total("migrants")/len(windows), builds_per_window=total("builds")/len(all_rows),
+                      migrations_per_window=total("migrants")/len(windows), builds_per_window=builds,
+                      repairs_per_window=total("repairs")/len(all_rows), searched_rows_per_window=searched,
+                      reference_bytes_step=total("referenceBytes")/steps/len(windows),
                       bond_builds_per_window=total("bondBuilds")/len(all_rows), calls_per_step=total("calls")/steps/len(all_rows))
     return result
 
@@ -110,14 +120,36 @@ def write(path, rows):
         writer.writerows(rows)
 
 
+def compare(summaries, baseline):
+    """Match complete configurations so changing rank count or precision cannot inflate gains."""
+    previous = {}
+    with baseline.open(newline="") as source:
+        for row in csv.DictReader(source):
+            row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+            key = tuple(row[field] for field in CONFIG)
+            wall = float(row["ms_step"])
+            if key in previous or not math.isfinite(wall) or wall <= 0:
+                raise ValueError(f"Duplicate or invalid baseline for {key}")
+            previous[key] = wall
+    for row in summaries:
+        key = tuple(row[field] for field in CONFIG)
+        if key not in previous:
+            raise ValueError(f"No matching baseline for {key}")
+        row["baseline_ms_step"] = previous[key]
+        row["vs_baseline"] = previous[key]/row["ms_step"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", nargs="+", type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--baseline", type=Path, help="Earlier summary.csv with matching configurations")
     args = parser.parse_args()
     phases = []
     runs = read(args.inputs)
     summaries = [summarize(k, v, phases) for k, v in runs.items()]
+    if args.baseline:
+        compare(summaries, args.baseline)
     baselines, scalar = {}, {}
     for row in summaries:
         workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
