@@ -1,14 +1,15 @@
 # Tiled iSoLF POPC benchmark
 
 Use this benchmark to compare OpenMM CPU thread counts and fixed-slab
-MpiCpu rank counts on the same host. Each MPI rank uses a single thread.
+MpiCpu configurations on the same host. Each MPI rank uses one compute
+thread by default.
 Use the [POPC fixture instructions](../README.md#optional-openmicron-isolf-popc-validation)
 to prepare the pinned openMICRON input and configure the build with testing,
-CPU and MPI enabled. Use a Release build. The two optional smoke tests
+CPU and MPI enabled. Use a Release build. The three optional smoke tests
 exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
-See the [original measurements](RESULTS.md), the [kernel comparison](PR8_RESULTS.md)
-and the [migration comparison](PR9_RESULTS.md).
+See the [original measurements](RESULTS.md), [kernel comparison](PR8_RESULTS.md),
+[migration comparison](PR9_RESULTS.md) and [hybrid measurements](PR10_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -61,9 +62,10 @@ python3 platforms/mpi_cpu/benchmarks/summarize.py \
 
 The positional arguments after the plugin paths and fixture directory are
 tiles per side, warmup steps, timed steps, repeats, initial x velocity in
-nm/ps, and CPU thread count. Zero threads selects MpiCpu, which takes an
-optional final argument of `Scalar` (default) or `CpuVector`. CPU requires
-a single process and no final kernel argument. Set rank placement and
+nm/ps, and CPU thread count. Zero selects MpiCpu, which takes an optional
+kernel (`Scalar` by default or `CpuVector`) followed by optional compute
+threads per rank (default 1). CPU requires a single process and no further
+arguments. Set rank placement and
 thread affinity for the machine and record them when reporting results.
 
 For a before/after comparison, keep each revision's logs in a separate
@@ -85,6 +87,51 @@ arguments `4 8 128 3 -2 0 Scalar` or `4 8 128 3 -2 0 CpuVector`.
 To check which migrations bookend the eight-rank drift window, time
 one step with `10 2 1 1 -2 0 CpuVector` and `10 18 1 1 -2 0 CpuVector`.
 Sum the `migrants` field over ranks for steps 3 and 19 respectively.
+
+## Fixed budget of eight compute threads
+
+Use the build and plugin paths above. These runs cover all four layouts,
+both kernels and native CPU, including uniform drift for every size.
+The longer vector cases repeat the 64,000-bead comparison and the small
+drift case in reverse layout order. Keep these logs separate from earlier
+sweeps.
+
+```sh
+out="$build/hybrid"
+mkdir -p "$out"
+for k in 10 4 22
+do
+    for drift in 0 -2
+    do
+        mpiexec -n 1 "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+            "$k" 3 16 3 "$drift" 8 > "$out/${k}_${drift}_CPU.csv" || exit 1
+        for p in 1 2 4 8
+        do
+            for kernel in CpuVector Scalar
+            do
+                mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+                    "$k" 3 16 3 "$drift" 0 "$kernel" "$((8/p))" \
+                    > "$out/${k}_${drift}_${p}_${kernel}.csv" || exit 1
+            done
+        done
+    done
+done
+long_window() {
+    k="$1"
+    drift="$2"
+    for p in 8 4 2 1
+    do
+        mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+            "$k" 8 128 3 "$drift" 0 CpuVector "$((8/p))" > "$out/long_${k}_${drift}_${p}.csv" || exit 1
+    done
+    mpiexec -n 1 "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+        "$k" 8 128 3 "$drift" 8 > "$out/long_${k}_${drift}_CPU.csv" || exit 1
+}
+long_window 10 0
+long_window 10 -2
+long_window 4 -2
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/hybrid-results" "$out"/*.csv
+```
 
 ## Workload and checks
 
@@ -131,7 +178,17 @@ and include multiple migration and rebuild events.
   wall time per step and its range. Speedup uses one rank or one CPU
   thread of the same kernel, workload, drift and step settings.
   `vs_scalar` divides the Scalar median by the CpuVector median for
-  matching workloads and rank counts. A value above one favors CpuVector.
+  matching workloads, ranks and threads per rank. A value above one favors CpuVector.
+  `vs_pure_mpi` and `vs_native_cpu` divide the respective baseline time by
+  the measured MPI time at equal total compute threads and workload.
+  The pure MPI baseline uses the same kernel with one thread per rank.
+  A value above one favors the measured layout. These ratios require
+  the corresponding controls in the same sweep.
+  `min_worker_pairs` and `max_worker_pairs` are the smallest and largest
+  per-worker pair counts over timed windows and ranks. Work is dynamically
+  scheduled. Faster workers can legitimately process more pairs.
+  `peak_worker_force_bytes_rank` is the maximum allocated private force
+  capacity on one rank. It excludes expression workspaces and shared arrays.
   Logs without a kernel field are read as Scalar for MpiCpu and CPU for
   native runs. Summarize separate sweeps into different directories to
   avoid duplicate rank records.
@@ -144,7 +201,8 @@ and include multiple migration and rebuild events.
   individual slow steps. The maximum of each phase can occur on a
   different rank.
 - `nonbonded` covers candidate traversal, exclusions, distance and cutoff
-  checks, expression evaluation and force accumulation. `bonded` covers
+  checks, expression evaluation, worker dispatch and local force reduction.
+  The parent measures elapsed time around the pool. `bonded` covers
   bonds and angles. `neighbors` covers the local search, snapshot lookup
   and pair remapping. `routes`
   builds communication maps. `ghost`, `reverse`, `integrate` and `migrate`

@@ -83,7 +83,10 @@ vector<Key> bruteForce(const System& system, const vector<Vec3>& positions, int 
 }
 
 void verifyPairs(MpiCpuPlatform& platform, const Context& context, const State& state, int rank, int size, int groups) {
-    const auto& local = platform.getPairDiagnostics(context).evaluated;
+    const auto& stats = platform.getPairDiagnostics(context);
+    const auto& local = stats.evaluated;
+    check(accumulate(stats.workerPairs.begin(), stats.workerPairs.end(), size_t(0)) == local.size(),
+          "Worker counts disagree with the local pair trace");
     auto ids = platform.getOwnedIds(context);
     set<int> owned(ids.begin(), ids.end());
     vector<int> packed;
@@ -160,6 +163,8 @@ void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kerne
         VerletIntegrator verlet(0.001);
         Context mpi(system, verlet, platform, {{"CellScale", scale}, {"NonbondedKernel", kernel}});
         check(platform.getPropertyValue(mpi, "NonbondedKernel") == kernel, "Wrong kernel property");
+        int threads = stoi(platform.getPropertyDefaultValue("Threads"));
+        check(stoi(platform.getPropertyValue(mpi, "Threads")) == threads, "Wrong Threads property");
         mpi.setPositions(pos);
         platform.recordPairs(mpi, true);
         for (int mask : {-1, 2, 4, 0}) {
@@ -172,6 +177,9 @@ void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kerne
             const auto& stats = platform.getPairDiagnostics(mpi);
             check(stats.builds == 1, "Rebuilt unchanged Verlet list");
             if (mask == -1) {
+                check(stats.workerPairs.size() == size_t(threads) &&
+                      *min_element(stats.workerPairs.begin(), stats.workerPairs.end()) > 0,
+                      "Expected work on every thread in the dense cell test");
                 int ghosts = stats.ghosts, work = stats.evaluated.size(), maxWork = 0, total = 0;
                 MPI_Reduce(&work, &maxWork, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
                 MPI_Reduce(&work, &total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -181,6 +189,47 @@ void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kerne
                     cout << "N=256 ranks=" << size << " cellScale=" << scale << " pairs=" << total
                          << " ghosts/owned=" << allGhosts/256.0 << " max/mean pair work=" << maxWork*double(size)/total << endl;
             }
+        }
+    }
+}
+
+void testThreadBuffers(MpiCpuPlatform& platform, int rank, const string& kernel) {
+    // Compare two simultaneous contexts on the same rank. Both terms
+    // write to shared endpoints and have different exclusions and cutoffs.
+    System system;
+    makeBox(system, 96);
+    addTerm(system, 1.6, 1).addExclusion(0, 1);
+    addTerm(system, 1.1, 2).addExclusion(1, 2);
+    VerletIntegrator one(0.001), two(0.001);
+    Context serial(system, one, platform, {{"Threads", "1"}, {"NonbondedKernel", kernel}});
+    Context parallel(system, two, platform, {{"Threads", "2"}, {"NonbondedKernel", kernel}});
+    check(platform.getPropertyValue(serial, "Threads") == "1" &&
+          platform.getPropertyValue(parallel, "Threads") == "2", "Context thread counts must be independent");
+    vector<Vec3> x;
+    if (rank == 0)
+        for (int i = 0; i < 96; i++)
+            x.emplace_back(0.1*(i%8)-0.33, 0.15*((i/8)%4), 0.17*(i/32));
+    serial.setPositions(x);
+    parallel.setPositions(x);
+    // Verlet can request forces even when reporting just the energy.
+    // Mask out both terms to verify that the pool remains idle.
+    platform.startProfiling(parallel);
+    parallel.getState(State::Energy, false, 0);
+    check(platform.stopProfiling(parallel).peakWorkerForceBytes == 0, "Disabled group used thread buffers");
+    for (int mask : {-1, 4, 2, 0, -1}) {
+        serial.setParameter("strength", 1.0+0.1*mask);
+        parallel.setParameter("strength", 1.0+0.1*mask);
+        auto ref = serial.getState(fields, false, mask);
+        platform.startProfiling(parallel);
+        auto state = parallel.getState(fields, false, mask);
+        auto profile = platform.stopProfiling(parallel);
+        check(profile.workerPairs.size() == 2 && profile.pairs == profile.workerPairs[0]+profile.workerPairs[1],
+              "Incorrect thread accounting across terms");
+        if (rank == 0) {
+            compareState(state, ref, kernel == "Scalar" ? 1e-10 : 5e-5);
+            if (mask != 0)
+                check(profile.workerPairs[0] && profile.workerPairs[1] && profile.peakWorkerForceBytes > 0,
+                      "Missing worker contributions");
         }
     }
 }
@@ -682,6 +731,8 @@ void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
     for (string kernel : {"Scalar", "CpuVector"}) {
         testTables(platform, rank, size, kernel);
         testCells(platform, rank, size, kernel);
+        if (platform.getPropertyDefaultValue("Threads") != "1")
+            testThreadBuffers(platform, rank, kernel);
         testLennardJones(platform, rank, size, kernel);
         testSkin(platform, rank, size, kernel);
         testMigrationRepair(platform, rank, size, kernel);

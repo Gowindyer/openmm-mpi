@@ -161,7 +161,8 @@ void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system
         if (rank != 0)
             return;
         auto report = [&](const string& name, const TrajectoryErrors& result, const TrajectoryErrors& limit) {
-            cout << "POPC trajectory kernel=" << kernel << " ranks=" << size << " steps=" << steps << " migrations=" << migrations
+            cout << "POPC trajectory kernel=" << kernel << " ranks=" << size << " threads=" << platform.getPropertyValue(mpi, "Threads")
+                 << " steps=" << steps << " migrations=" << migrations
                  << " builds=" << stats.builds << " repairs=" << stats.repairs << " bondBuilds=" << stats.bondBuilds
                  << " against=" << name << " energyError=" << result.energy
                  << " kineticError=" << result.kinetic << " forceError=" << result.force
@@ -279,7 +280,8 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
                     Errors errors;
                     for (const State* result : {&state, &energy, &forces})
                         errors.compare(*result, frame.expected.at(mask));
-                    cout << "POPC " << frame.label << " kernel=" << kernel << " ranks=" << size << " cellScale=" << scale
+                    cout << "POPC " << frame.label << " kernel=" << kernel << " ranks=" << size
+                         << " threads=" << platform.getPropertyValue(context, "Threads") << " cellScale=" << scale
                          << " mask=" << mask << " bonds=" << totals[3] << " angles=" << totals[4] << " bondGhosts=" << totals[5]
                          << " candidates=" << totals[0] << " pairs=" << totals[1] << " ghosts=" << totals[2]
                          << " builds=" << stats.builds << " bondBuilds=" << stats.bondBuilds

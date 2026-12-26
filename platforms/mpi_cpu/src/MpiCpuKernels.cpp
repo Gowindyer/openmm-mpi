@@ -5,7 +5,9 @@
 #include "openmm/KernelFactory.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/ThreadPool.h"
 #include "openmm/kernels.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -154,6 +156,9 @@ public:
         if (mismatch)
             throw OpenMMException("MpiCpu force requests or global parameters differ across ranks, are nonfinite or exceed kernel range");
         data.potential = 0;
+        data.workerFailed = false;
+        data.clearWorkerForces = includeForces;
+        fill(data.diagnostics.workerPairs.begin(), data.diagnostics.workerPairs.end(), 0);
         data.diagnostics.evaluated.clear();
         data.diagnostics.evaluatedBonds.clear();
         data.diagnostics.evaluatedAngles.clear();
@@ -168,6 +173,39 @@ public:
         auto& data = dataFor(context);
         if (!data.hasForces())
             return 0;
+        if (data.pool && (groups & data.neighborGroups)) {
+            // The normal force validity reduction below also propagates
+            // worker errors. Energy-only requests need a separate check.
+            if (!includeForces) {
+                int failed = data.workerFailed;
+                data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, data.comm);
+                if (failed)
+                    throw OpenMMException("MpiCpu nonbonded worker failed");
+            }
+            else if (!data.workerFailed && !data.clearWorkerForces) {
+                MpiProfile::Timer timer(data.profile, MpiProfile::Nonbonded);
+                auto& list = *data.neighbors;
+                if (data.profile.enabled) {
+                    uint64_t bytes = 0;
+                    for (const auto& buffer : data.workerForces)
+                        bytes += buffer.capacity()*sizeof(Vec3);
+                    data.profile.peakWorkerForceBytes = max(data.profile.peakWorkerForceBytes, bytes);
+                }
+                // Each worker reduces a disjoint interval. Add to existing
+                // bonded contributions, then return ghost forces exactly once.
+                data.pool->execute([&](ThreadPool& pool, int thread) {
+                    size_t begin = list.getNumSlots()*thread/pool.getNumThreads();
+                    size_t end = list.getNumSlots()*(thread+1)/pool.getNumThreads();
+                    for (size_t i = begin; i < end; i++) {
+                        Vec3 sum;
+                        for (const auto& forces : data.workerForces)
+                            sum += forces[i];
+                        list.secondForce(data, i) += sum;
+                    }
+                });
+                data.pool->waitForThreads();
+            }
+        }
         if (includeForces) {
             if (groups & data.neighborGroups)
                 data.neighbors->returnForces(data);
@@ -180,7 +218,13 @@ public:
                 for (int j = 0; j < 3; j++)
                     if (!isfinite(force[j]))
                         invalid = 1;
+            // Even a rank that skipped reduction on failure participated
+            // in both scheduled reverse exchanges before reaching here.
+            if (data.workerFailed)
+                invalid = 2;
             data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
+            if (invalid == 2)
+                throw OpenMMException("MpiCpu nonbonded worker failed");
             if (invalid)
                 throw OpenMMException("Nonfinite MpiCpu forces, check for overlapping particles");
         }
@@ -218,8 +262,10 @@ public:
             return new VerletKernel(name, platform);
         if (name == ForceKernel::Name())
             return new ForceKernel(name, platform);
-        if (name == CalcCustomNonbondedForceKernel::Name())
-            return createMpiCustomNonbondedKernel(platform, dataFor(context).useCpuVector);
+        if (name == CalcCustomNonbondedForceKernel::Name()) {
+            auto& data = dataFor(context);
+            return createMpiCustomNonbondedKernel(platform, data.useCpuVector, data.pool ? data.pool->getNumThreads() : 1);
+        }
         if (name == CalcHarmonicBondForceKernel::Name())
             return createMpiHarmonicBondKernel(platform);
         if (name == CalcHarmonicAngleForceKernel::Name())

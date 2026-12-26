@@ -69,6 +69,8 @@ void testPreflight(Platform& platform) {
     reject("constraints", [](System& s, auto&, auto&) { s.addConstraint(0, 0, 1); });
     reject("properties", [](auto&, auto&, auto& p) { p["Invalid"] = "1"; });
     reject("NonbondedKernel", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "Unknown"; });
+    for (const string value : {"", "-1", "0", "3.5", "2x", "99999999999999999999"})
+        reject("Threads", [&](auto&, auto&, auto& p) { p["Threads"] = value; });
     reject("positive", [](System& s, auto&, auto&) { s.setParticleMass(0, 0); });
     reject("orthorhombic", [](System& s, auto&, auto&) {
         s.setDefaultPeriodicBoxVectors(Vec3(8, 0, 0), Vec3(1, 6, 0), Vec3(0, 0, 4));
@@ -78,6 +80,8 @@ void testPreflight(Platform& platform) {
         reject("settings differ", [](System& s, auto&, auto&) { s.setParticleMass(3, 7); });
         reject("settings differ", [](auto&, auto& v, auto&) { v.setStepSize(0.002); });
         reject("settings differ", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "CpuVector"; });
+        if (platform.getPropertyDefaultValue("Threads") != "1")
+            reject("settings differ", [](auto&, auto&, auto& p) { p["Threads"] = "1"; });
     }
     System system;
     setup(system, 5);
@@ -209,12 +213,19 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rankId);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        require(argc == 3 || argc == 4, "Expected CPU and MpiCpu plugin paths and an optional POPC directory");
+        require(argc >= 3 && argc <= 6, "Expected plugin paths, optional --threads N and optional POPC directory");
         Platform::loadPluginLibrary(argv[1]);
         Platform::loadPluginLibrary(argv[2]);
         auto& platform = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
-        if (argc == 4)
-            testMpiPopc(platform, rankId, ranks, argv[3]);
+        require(platform.getPropertyDefaultValue("Threads") == "1", "Unexpected default MPI thread count");
+        int next = 3;
+        if (argc > 4 && string(argv[3]) == "--threads") {
+            platform.setPropertyDefaultValue("Threads", argv[4]);
+            next += 2;
+        }
+        require(argc == next || argc == next+1, "Invalid test options");
+        if (argc == next+1)
+            testMpiPopc(platform, rankId, ranks, argv[next]);
         else {
             testPreflight(platform);
             testTrajectory(platform);

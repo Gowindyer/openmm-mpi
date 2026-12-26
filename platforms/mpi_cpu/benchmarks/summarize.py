@@ -34,7 +34,8 @@ def read(paths):
                     raise ValueError(f"Invalid kernel in {path}")
                 key = tuple(row[field] for field in CONFIG)
                 repeat, rank = int(row["repeat"]), int(row["rank"])
-                if row["platform"] not in ("CPU", "MpiCpu") or int(row["steps"]) < 1 or repeat < 0:
+                if (row["platform"] not in ("CPU", "MpiCpu") or int(row["steps"]) < 1 or repeat < 0
+                        or int(row["threads"]) < 1 or int(row["ranks"]) < 1):
                     raise ValueError(f"Invalid benchmark configuration in {path}")
                 ranks = runs[key][repeat]
                 if rank in ranks:
@@ -75,6 +76,11 @@ def summarize(key, repeats, phases):
             raise ValueError(f"Missing MPI counters in {key}")
         if mpi and any(len({row[field] for row in rows}) != 1 for field in ("builds", "repairs")):
             raise ValueError(f"Inconsistent list decisions in {key}")
+        if mpi and "minWorkerPairs" in rows[0]:
+            threads = int(config["threads"])
+            for row in rows:
+                if not 0 <= row["minWorkerPairs"]*threads <= row["pairs"] <= row["maxWorkerPairs"]*threads:
+                    raise ValueError(f"Inconsistent worker counts in {key}")
         windows.append(rows)
         walls.append(max(row["wall_s"] for row in rows)*1000/steps)
         if mpi:
@@ -97,6 +103,10 @@ def summarize(key, repeats, phases):
         return median(max(row[field] for row in rows)/average for rows, average in zip(windows, averages))
 
     if mpi:
+        if "peakWorkerForceBytes" in all_rows[0]:
+            result["peak_worker_force_bytes_rank"] = max(row["peakWorkerForceBytes"] for row in all_rows)
+            result["min_worker_pairs"] = min(row["minWorkerPairs"] for row in all_rows)
+            result["max_worker_pairs"] = max(row["maxWorkerPairs"] for row in all_rows)
         for field in (*LOCAL, *MPI, "mpi", "other"):
             result[field+"_pct"] = 100*total(field+"_s")/total("wall_s")
         builds = total("builds")/len(all_rows)
@@ -150,21 +160,34 @@ def main():
     summaries = [summarize(k, v, phases) for k, v in runs.items()]
     if args.baseline:
         compare(summaries, args.baseline)
-    baselines, scalar = {}, {}
+    baselines, scalar, pure_mpi, native = {}, {}, {}, {}
     for row in summaries:
         workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
+        row["total_threads"] = int(row["ranks"])*int(row["threads"])
         if row["ranks"] == row["threads"] == "1":
             baselines[row["kernel"], workload] = row["ms_step"]
         if row["kernel"] == "Scalar":
-            scalar[row["ranks"], workload] = row["ms_step"]
+            scalar[row["ranks"], row["threads"], workload] = row["ms_step"]
+        if row["platform"] == "MpiCpu" and row["threads"] == "1":
+            pure_mpi[row["kernel"], row["total_threads"], workload] = row["ms_step"]
+        if row["platform"] == "CPU":
+            native[row["total_threads"], workload] = row["ms_step"]
     for row in summaries:
         workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
         baseline = baselines.get((row["kernel"], workload))
         if baseline:
             row["speedup"] = baseline/row["ms_step"]
             row["efficiency"] = row["speedup"]/(int(row["ranks"])*int(row["threads"]))
-        if row["kernel"] == "CpuVector" and (row["ranks"], workload) in scalar:
-            row["vs_scalar"] = scalar[row["ranks"], workload]/row["ms_step"]
+        matched = row["ranks"], row["threads"], workload
+        if row["kernel"] == "CpuVector" and matched in scalar:
+            row["vs_scalar"] = scalar[matched]/row["ms_step"]
+        if row["platform"] == "MpiCpu":
+            mpi = pure_mpi.get((row["kernel"], row["total_threads"], workload))
+            cpu = native.get((row["total_threads"], workload))
+            if mpi:
+                row["vs_pure_mpi"] = mpi/row["ms_step"]
+            if cpu:
+                row["vs_native_cpu"] = cpu/row["ms_step"]
     args.output.mkdir(parents=True, exist_ok=True)
     summaries.sort(key=lambda r: (int(r["particles"]), float(r["drift"]), int(r["steps"]),
                                   r["platform"], int(r["ranks"]), int(r["threads"]), r["kernel"]))

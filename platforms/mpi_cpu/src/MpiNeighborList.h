@@ -18,6 +18,7 @@ public:
     void prepare(MpiCpuData& data, bool includeForces);
     void returnForces(MpiCpuData& data);
     const std::vector<Pair>& getPairs() const { return pairs; }
+    size_t getNumSlots() const { return ids.size(); }
     size_t getGeneration() const { return generation; }
     // Carry cached exclusions across a repair. Return the start of the new rows.
     size_t remapExclusions(size_t previous, std::vector<size_t>& excluded) const;

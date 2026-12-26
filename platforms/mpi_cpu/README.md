@@ -15,7 +15,7 @@ cmake -S . -B build-mpi -DBUILD_TESTING=ON \
   -DOPENMM_BUILD_MPI_CPU_LIB=ON -DOPENMM_BUILD_CPU_LIB=ON \
   -DOPENMM_BUILD_C_AND_FORTRAN_WRAPPERS=OFF -DOPENMM_BUILD_PYTHON_WRAPPERS=OFF
 cmake --build build-mpi --target TestMpiCpu --parallel 4
-ctest --test-dir build-mpi -V -R '^TestMpiCpu_[1234]$'
+ctest --test-dir build-mpi -V -R '^TestMpiCpu(Hybrid)?_[1234]$'
 ```
 
 If FindMPI locates the MPICH libraries but Apple Clang cannot find
@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 7 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 8 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -112,14 +112,53 @@ Context context(system, integrator, Platform::getPlatformByName("MpiCpu"),
 time to Lepton. Distances entering the expression, particle parameters,
 global parameters and expression outputs use float precision. Pair
 selection, periodic displacements, force projection, accumulation, MPI
-exchange, bonded terms and integration stay in double precision. The
-native CPU neighbor list and thread pool are never created by MpiCpu.
+exchange, bonded terms and integration stay in double precision. Both
+kernels use the distributed neighbor list and can use the same rank-local
+OpenMM thread pool.
 
 The mixed precision option can change branches in expressions such as
 `step()` or the rounded index of a discrete table. Validate each model
 against Scalar before using it for production trajectories. A strictly
 double-precision cutoff cannot prevent rounding inside the expression.
 Invalid kernel names or inconsistent rank selections fail at preflight.
+
+## Combining MPI ranks and CPU threads
+
+Set the `Threads` property on each Context to the number of nonbonded
+compute threads per rank. For two ranks with four workers each, launch
+the program with `mpiexec -n 2` and use the following on both ranks.
+
+```cpp
+Context context(system, integrator, Platform::getPlatformByName("MpiCpu"),
+                {{"Threads", "4"}, {"NonbondedKernel", "CpuVector"}});
+```
+
+The default of one executes directly on the calling thread. For larger
+values, a Context with nonbonded terms creates one OpenMM `ThreadPool`.
+Every rank must specify the same positive integer, at most the logical
+processor count reported by its host. This per-rank check does not prevent
+oversubscription across ranks. Plan rank placement and affinity for the
+total number of workers on each host. The MPI initialization thread waits
+while workers compute and remains the only thread making MPI calls,
+including profiling calls. Neighbor searches, migration, bonded evaluation
+and Verlet updates still run on that thread.
+
+For each selected nonbonded term, workers share the immutable candidate
+list, current positions, parameter arrays and sorted exclusion indices.
+Each starts with one range of candidates and claims further ranges from
+an atomic counter. Each has its own Lepton evaluator and energy and pair
+counters. All selected terms share one private force buffer per worker.
+After the final term, workers sum disjoint intervals into the rank's owned
+and ghost forces. The controlling thread then returns ghost forces before
+integration. Scheduling changes the addition order, so repeated runs
+can differ at floating-point roundoff.
+
+The extra force storage for T workers is approximately
+`T * (owned + cutoff ghosts) * sizeof(Vec3)` per rank plus retained
+allocation capacity. Single-thread execution avoids this storage.
+The kernel skips private force buffers when forces are not requested.
+Verlet can still require forces for a kinetic energy report. Disabled
+nonbonded groups skip the pool and the nonbonded exchange.
 
 ## Ownership and memory
 
@@ -226,7 +265,7 @@ exclusions are replicated. Rank 0 allocates temporary global buffers for
 input, output and temperature initialization. Stepping uses `MPI_Alltoallv`
 with zero counts for unrelated ranks and collective checks on every step.
 Small boxes can require every remote particle as a ghost. The prototype
-has no thread parallelism within a rank or dynamic load balancing yet.
+uses fixed MPI slabs. Dynamic work distribution is local to a rank.
 
 ## Verification
 
@@ -238,7 +277,9 @@ single rank, redistribution through empty ranks, and storage at 1,024 and
 65,536 particles. The reported bytes count allocated particle capacity,
 excluding metadata, transient buffers and MPI runtime memory.
 
-The interacting tests run with 1, 2, 3 and 4 ranks.
+The interacting tests run with 1, 2, 3 and 4 ranks using one or two compute
+threads per rank. The dense cell test checks worker participation. Pair
+traces must agree with both worker counts and exhaustive enumeration.
 
 | Fixture | Checks |
 | --- | --- |
@@ -274,7 +315,7 @@ python3 platforms/mpi_cpu/tests/prepare_popc.py \
   "$OPENMICRON/tests/fixtures/isolf_physics" build-mpi/mpi-popc
 cmake -S . -B build-mpi -DOPENMM_MPI_CPU_POPC_FIXTURE="$PWD/build-mpi/mpi-popc"
 cmake --build build-mpi --target TestMpiCpu --parallel 4
-ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc_[1234]$'
+ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc(Hybrid)?_[1234]$'
 ```
 
 The exporter checks all three input file hashes. Rerun it to generate
@@ -286,7 +327,7 @@ custom nonbonded force with a 4 × 4 table and 896 exclusions in group 3.
 The fixture has no barostat or center-of-mass motion remover.
 
 Three frames, four rank counts, three cell scales and seven nonempty
-group selections give 252 static cases per kernel. Masks 2, 4 and 8 isolate each
+group selections give 252 static cases per kernel and thread count. Masks 2, 4 and 8 isolate each
 term. Masks 6, 10 and 12 use sums of two saved terms. Mask 14 uses the
 saved full-system energy and forces directly. The test checks each local
 bond and angle index, ownership, the set size of distinct remote endpoints
@@ -322,5 +363,6 @@ Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.
 The [tiled iSoLF benchmark](benchmarks/README.md) runs the same fixed-box
 workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
 payload counts and tests of interactions across tile boundaries.
-See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md)
-and the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md).
+See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md),
+the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md)
+and the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md).
