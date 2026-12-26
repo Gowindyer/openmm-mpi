@@ -70,8 +70,13 @@ def summarize(key, repeats, phases):
         rows = list(records.values())
         if sum(row["owned"] for row in rows) != int(config["particles"]):
             raise ValueError(f"Invalid ownership in {key}")
-        if sum(row["ghostBytes"]-row["reverseBytes"] for row in rows) != 0:
+        if sum(row["ghostBytes"]-row["reverseBytes"]-row.get("snapshotExtraBytes", 0) for row in rows) != 0:
             raise ValueError(f"Forward/reverse payload mismatch in {key}")
+        if mpi and "activeGhosts" in rows[0]:
+            if any(not 0 <= r["activeGhosts"] <= r["ghosts"] or not 0 <= r["haloPeers"] < ranks for r in rows):
+                raise ValueError(f"Invalid active halo size in {key}")
+            if any(r["referenceBytes"] != 0 for r in rows):
+                raise ValueError(f"Repair sent frozen positions in {key}")
         if mpi and (any(row["calls"] <= 0 for row in rows) or sum(row["pairs"] for row in rows) <= 0):
             raise ValueError(f"Missing MPI counters in {key}")
         if mpi and any(len({row[field] for row in rows}) != 1 for field in ("builds", "repairs")):
@@ -103,6 +108,14 @@ def summarize(key, repeats, phases):
         return median(max(row[field] for row in rows)/average for rows, average in zip(windows, averages))
 
     if mpi:
+        if "activeGhosts" in all_rows[0]:
+            result.update(active_ghost_owned=total("activeGhosts")/total("owned"),
+                          max_halo_peers=max(row["haloPeers"] for row in all_rows),
+                          halo_id_bytes_step=total("haloIdBytes")/steps/len(windows),
+                          halo_mask_bytes_step=total("haloMaskBytes")/steps/len(windows),
+                          snapshot_extra_bytes_step=total("snapshotExtraBytes")/steps/len(windows),
+                          halo_messages_step=total("haloMessages")/steps/len(windows),
+                          migration_windows=total("migrationWindows")/len(all_rows))
         if "peakWorkerForceBytes" in all_rows[0]:
             result["peak_worker_force_bytes_rank"] = max(row["peakWorkerForceBytes"] for row in all_rows)
             result["min_worker_pairs"] = min(row["minWorkerPairs"] for row in all_rows)
@@ -111,7 +124,8 @@ def summarize(key, repeats, phases):
             result[field+"_pct"] = 100*total(field+"_s")/total("wall_s")
         builds = total("builds")/len(all_rows)
         searched = total("searchedRows")/len(windows) if "searchedRows" in all_rows[0] else builds*int(config["particles"])
-        result.update(pairs_per_step=total("pairs")/steps/len(windows), pair_max_mean=imbalance("pairs"),
+        result.update(mpi_mean_ms=1000*total("mpi_s")/len(all_rows)/steps,
+                      pairs_per_step=total("pairs")/steps/len(windows), pair_max_mean=imbalance("pairs"),
                       nonbonded_max_mean=imbalance("nonbonded_s"), owned_max_mean=imbalance("owned"),
                       ghost_owned=total("ghosts")/total("owned"),
                       vector_bytes_step=(total("ghostBytes")+total("reverseBytes"))/steps/len(windows),
@@ -140,13 +154,18 @@ def compare(summaries, baseline):
             wall = float(row["ms_step"])
             if key in previous or not math.isfinite(wall) or wall <= 0:
                 raise ValueError(f"Duplicate or invalid baseline for {key}")
-            previous[key] = wall
+            previous[key] = row
     for row in summaries:
         key = tuple(row[field] for field in CONFIG)
         if key not in previous:
             raise ValueError(f"No matching baseline for {key}")
-        row["baseline_ms_step"] = previous[key]
-        row["vs_baseline"] = previous[key]/row["ms_step"]
+        old = previous[key]
+        row["baseline_ms_step"] = float(old["ms_step"])
+        row["vs_baseline"] = row["baseline_ms_step"]/row["ms_step"]
+        if row["platform"] == "MpiCpu":
+            for field in ("mpi_pct", "mpi_mean_ms", "vector_bytes_step", "reference_bytes_step"):
+                if old.get(field):
+                    row["baseline_"+field] = float(old[field])
 
 
 def main():

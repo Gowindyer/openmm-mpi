@@ -1,8 +1,6 @@
 #include "MpiNeighborList.h"
-#include "openmm/OpenMMException.h"
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <numeric>
 #include <unordered_map>
 
@@ -33,78 +31,6 @@ struct CellHash {
 
 MpiNeighborList::MpiNeighborList(double cutoff, double cellScale) :
         skin(0.2*cutoff), radius(cutoff+skin), cellScale(cellScale) {
-}
-
-bool MpiNeighborList::restoreReference(MpiCpuData& data) {
-    MpiProfile::Timer timer(data.profile, MpiProfile::Neighbors);
-    // A short crossing normally promotes a previous ghost. If a particle
-    // arrived from outside that snapshot we need a fresh spatial search.
-    unordered_map<int, int> slots;
-    slots.reserve(ids.size());
-    for (int i = 0; i < (int) ids.size(); i++)
-        slots.emplace(ids[i], i);
-    vector<Vec3> restored(data.owned.size());
-    for (size_t i = 0; i < data.owned.size(); i++) {
-        auto old = slots.find(data.owned[i].id);
-        if (old == slots.end())
-            return false;
-        restored[i] = reference[old->second];
-    }
-    reference.swap(restored);
-    return true;
-}
-
-void MpiNeighborList::buildRoutes(MpiCpuData& data, bool repair) {
-    MpiProfile::Timer timer(data.profile, MpiProfile::Routes);
-    // An expanded slab may reach several ranks or wrap to the same rank
-    // twice. Enumerate at most one period of destinations for each particle.
-    const int size = data.size;
-    double length = data.box[0][0];
-    // On a repair, an anchor's build coordinate can be up to half a
-    // skin outside its current slab. Route partners by build position.
-    double reach = (repair ? radius+0.5*skin : radius)/length;
-    vector<vector<int>> exports(size);
-    for (int i = 0; i < (int) data.owned.size(); i++) {
-        double x = wrap(repair ? reference[i][0] : data.owned[i].position[0], length);
-        double center = x/length;
-        long long first = (long long) floor((center-reach)*size);
-        long long last = (long long) floor((center+reach)*size);
-        for (long long slab = first; slab <= last && slab < first+size; slab++) {
-            int dest = (slab%size+size)%size;
-            if (dest != data.rank)
-                exports[dest].push_back(i);
-        }
-    }
-    sendCounts.resize(size);
-    recvCounts.resize(size);
-    sendOffsets.resize(size);
-    recvOffsets.resize(size);
-    for (int r = 0; r < size; r++)
-        sendCounts[r] = exports[r].size();
-    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoall, sendCounts.data(), 1, MPI_INT,
-                      recvCounts.data(), 1, MPI_INT, data.comm);
-    long long sends = accumulate(sendCounts.begin(), sendCounts.end(), 0LL);
-    long long receives = accumulate(recvCounts.begin(), recvCounts.end(), 0LL);
-    int overflow = sends > numeric_limits<int>::max() || receives+data.owned.size() > numeric_limits<int>::max();
-    data.profile.call(MpiProfile::MpiRoutes, MPI_Allreduce, MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, data.comm);
-    if (overflow)
-        throw OpenMMException("MpiCpu halo exceeds the MPI count limit");
-    exclusive_scan(sendCounts.begin(), sendCounts.end(), sendOffsets.begin(), 0);
-    exclusive_scan(recvCounts.begin(), recvCounts.end(), recvOffsets.begin(), 0);
-    sendIndices = vector<int>(sends);
-    for (int r = 0; r < size; r++)
-        copy(exports[r].begin(), exports[r].end(), sendIndices.begin()+sendOffsets[r]);
-    vector<int> exportIds(sends);
-    for (size_t i = 0; i < exportIds.size(); i++)
-        exportIds[i] = data.owned[sendIndices[i]].id;
-    const int n = data.owned.size();
-    ids.resize(n+receives);
-    for (int i = 0; i < n; i++)
-        ids[i] = data.owned[i].id;
-    ghostPositions = vector<Vec3>(receives);
-    ghostForces = vector<Vec3>(receives);
-    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoallv, exportIds.data(), sendCounts.data(), sendOffsets.data(), MPI_INT,
-                      receives ? ids.data()+n : nullptr, recvCounts.data(), recvOffsets.data(), MPI_INT, data.comm);
 }
 
 Vec3 MpiNeighborList::displacement(const MpiCpuData& data, const Pair& pair) const {
@@ -229,86 +155,69 @@ size_t MpiNeighborList::remapExclusions(size_t previous, vector<size_t>& exclude
     return last.destination+(last.end-last.begin);
 }
 
-void MpiNeighborList::exchangePositions(MpiCpuData& data, bool frozen) {
-    vector<Vec3> positions(sendIndices.size());
-    for (size_t i = 0; i < positions.size(); i++)
-        positions[i] = frozen ? reference[sendIndices[i]] : data.owned[sendIndices[i]].position;
-    if (data.profile.enabled) {
-        if (frozen)
-            data.profile.referenceVectors += positions.size();
-        else
-            data.profile.ghostVectors += positions.size();
-    }
-    data.profile.call(frozen ? MpiProfile::MpiRoutes : MpiProfile::MpiGhost, MPI_Alltoallv,
-                      positions.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
-                      ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
-}
-
 void MpiNeighborList::prepare(MpiCpuData& data, bool includeForces) {
     MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
     enum { Reuse, Repair, Rebuild };
     int action = dirty ? Rebuild : (moved ? Repair : Reuse);
-    if (action == Repair && !restoreReference(data))
-        action = Rebuild;
+    Slots oldSlots;
+    if (action == Repair) {
+        oldSlots.reserve(ids.size());
+        for (int i = 0; i < (int) ids.size(); i++)
+            oldSlots.emplace(ids[i], i);
+    }
     if (action != Rebuild)
         for (size_t i = 0; i < data.owned.size(); i++) {
-            Vec3 delta = data.owned[i].position-reference[i];
+            size_t slot = i;
+            if (moved) {
+                auto it = oldSlots.find(data.owned[i].id);
+                if (it == oldSlots.end()) {
+                    action = Rebuild;
+                    break;
+                }
+                slot = it->second;
+            }
+            Vec3 delta = data.owned[i].position-reference[slot];
             if (delta.dot(delta) >= 0.25*skin*skin) {
                 action = Rebuild;
                 break;
             }
         }
-    // A stationary rank may need a different source for a ghost. Agree on
-    // the strongest action before changing any communication route.
     data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &action, 1, MPI_INT, MPI_MAX, data.comm);
     if (action != Reuse) {
-        const bool repair = action == Repair;
-        const int n = data.owned.size(), oldOwned = ids.size()-ghostPositions.size();
+        const int oldOwned = ids.size()-ghostPositions.size();
         vector<int> oldIds;
-        oldIds.swap(ids);
-        buildRoutes(data, repair);
-        // For a repair search at the original snapshot, never at a mixture
-        // of times. For a full build these are already current coordinates.
-        exchangePositions(data, repair);
-        MpiProfile::Timer build(data.profile, MpiProfile::Neighbors);
-        vector<int> search;
-        retained.clear();
-        if (repair) {
-            remapPairs(oldIds, oldOwned, search);
-            data.diagnostics.repairs++;
-        }
-        else {
-            reference = vector<Vec3>(ids.size());
-            for (int i = 0; i < n; i++)
-                reference[i] = data.owned[i].position;
-            vector<Pair>().swap(pairs);
-            search.resize(n);
-            iota(search.begin(), search.end(), 0);
+        bool changed = true;
+        if (action == Rebuild) {
+            buildSnapshot(data);
             data.diagnostics.builds++;
         }
-        reference.resize(ids.size());
-        copy(ghostPositions.begin(), ghostPositions.end(), reference.begin()+n);
-        appendPairs(data, search);
+        else {
+            changed = repairSnapshot(data, oldSlots, oldIds);
+            data.diagnostics.repairs++;
+        }
+        if (changed) {
+            MpiProfile::Timer build(data.profile, MpiProfile::Neighbors);
+            vector<int> search;
+            retained.clear();
+            if (action == Repair)
+                remapPairs(oldIds, oldOwned, search);
+            else {
+                vector<Pair>().swap(pairs);
+                search.resize(data.owned.size());
+                iota(search.begin(), search.end(), 0);
+            }
+            appendPairs(data, search);
+            generation++;
+            data.diagnostics.searchedRows += search.size();
+            data.diagnostics.ghosts = ghostPositions.size();
+            data.diagnostics.candidates = pairs.size();
+        }
+        // An unchanged rank can still receive new requests for its exports.
+        selectActive(data, action == Rebuild, changed);
         dirty = moved = false;
-        generation++;
-        data.diagnostics.searchedRows += search.size();
-        data.diagnostics.ghosts = ghostPositions.size();
-        data.diagnostics.candidates = pairs.size();
     }
     if (action != Rebuild)
-        exchangePositions(data, false);
+        exchangePositions(data);
     if (includeForces)
         ghostForces.assign(ghostPositions.size(), Vec3());
-}
-
-void MpiNeighborList::returnForces(MpiCpuData& data) {
-    MpiProfile::Timer timer(data.profile, MpiProfile::Reverse);
-    // Reverse the exact exchange, preserving the order within each source rank.
-    vector<Vec3> returned(sendIndices.size());
-    if (data.profile.enabled)
-        data.profile.reverseVectors += ghostForces.size();
-    data.profile.call(MpiProfile::MpiReverse, MPI_Alltoallv, ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
-                      returned.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
-    for (size_t i = 0; i < returned.size(); i++)
-        data.forces[sendIndices[i]] += returned[i];
 }

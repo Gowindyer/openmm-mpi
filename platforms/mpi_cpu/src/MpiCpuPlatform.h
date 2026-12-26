@@ -17,6 +17,7 @@ class ThreadPool;
 
 struct MpiPairDiagnostics {
     int ghosts = 0, builds = 0, repairs = 0;
+    int activeGhosts = 0, haloPeers = 0;
     size_t searchedRows = 0;
     size_t candidates = 0;
     // Counts for the last force request, summed over selected pair terms.

@@ -9,7 +9,8 @@ CPU and MPI enabled. Use a Release build. The three optional smoke tests
 exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
 See the [original measurements](RESULTS.md), [kernel comparison](PR8_RESULTS.md),
-[migration comparison](PR9_RESULTS.md) and [hybrid measurements](PR10_RESULTS.md).
+[migration comparison](PR9_RESULTS.md), [hybrid measurements](PR10_RESULTS.md)
+and [sparse exchange measurements](PR11_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -133,6 +134,16 @@ long_window 4 -2
 python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/hybrid-results" "$out"/*.csv
 ```
 
+To compare versions, repeat the fixed-budget sweep in separate directories
+using the corresponding benchmark executable and plugins. Pass the raw
+logs to the newer summarizer to include mean time in MPI on both sides.
+
+```sh
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/before" "$pr10"/*.csv
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/after" \
+    --baseline "$build/before/summary.csv" "$pr11"/*.csv
+```
+
 ## Workload and checks
 
 The input frame has 640 beads in a 6.68 × 6.68 × 20 nm periodic box.
@@ -208,17 +219,28 @@ and include multiple migration and rebuild events.
   builds communication maps. `ghost`, `reverse`, `integrate` and `migrate`
   measure local work with nested MPI calls subtracted. `other` is the
   residual wall time, including dispatch and buffer initialization.
-- `mpi` sums blocking calls in the Verlet path. Its five components cover
-  request and validity checks, route construction (including the extra
-  exchange of build coordinates on repair), current coordinate exchange,
+- `mpi` sums time in MPI including posting requests and waiting for them.
+  Its five components cover request and validity checks, route construction
+  (including repair notifications), current coordinate exchange,
   force return and migration including the owner directory. These times
   include waiting for slower ranks. They cannot isolate network latency
-  or establish inter-node bandwidth.
+  or establish inter-node bandwidth. `mpi_mean_ms` is the mean over all
+  ranks, steps and repetitions. `calls_per_step` counts each send, receive
+  and wait separately. A sparse exchange can use more calls than a collective.
 - `vector_bytes_step` sums the sent position and force vectors over all
   ranks per step, including both bonded and cutoff paths. It excludes
-  build coordinates, IDs, migration records, control messages and protocol
-  overhead. `reference_bytes_step` separately reports build coordinates.
-  `ghost_owned` counts cutoff ghost copies per owned bead.
+  repair coordinates, IDs, migration records, control messages and protocol
+  overhead. `reference_bytes_step` reports extra build coordinates sent on
+  repair in older versions. A full build uses current positions. Its
+  `snapshot_extra_bytes_step` is the subset of forward bytes with no matching
+  force return. `ghost_owned` counts snapshot ghost copies per owned bead.
+  `active_ghost_owned` uses only slots required by buffered candidates.
+- `halo_id_bytes_step` and `halo_mask_bytes_step` count nonbonded route IDs
+  and request masks sent globally. `max_halo_peers` is the largest count
+  stencil on one rank. `halo_messages_step` counts nonbonded coordinate and
+  force sends across ranks. `migration_windows` counts steps with at least
+  one migration, averaged over repetitions.
+  These counters exclude count discovery, MPI headers and internal traffic.
   `builds_per_window`, `repairs_per_window` and `bond_builds_per_window`
   are per-rank averages for full searches, nonbonded route repairs and
   bonded route refreshes. `searched_rows_per_window` sums the number

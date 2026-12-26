@@ -47,7 +47,7 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 8;
+constexpr int compatibilityVersion = 9;
 
 int parseThreads(const string& value) {
     int n = 0;

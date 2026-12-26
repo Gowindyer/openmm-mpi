@@ -2,6 +2,8 @@
 #define OPENMM_MPINEIGHBORLIST_H_
 
 #include "MpiCpuPlatform.h"
+#include "MpiExchange.h"
+#include <unordered_map>
 
 namespace OpenMM {
 
@@ -29,9 +31,15 @@ public:
     Vec3 displacement(const MpiCpuData& data, const Pair& pair) const;
 
 private:
-    bool restoreReference(MpiCpuData& data);
-    void buildRoutes(MpiCpuData& data, bool repair);
-    void exchangePositions(MpiCpuData& data, bool frozen);
+    using Rows = std::vector<std::vector<int>>;
+    using Slots = std::unordered_map<int, int>;
+    void initializePeers(MpiCpuData& data);
+    void route(const MpiCpuData& data, const Vec3& position, int index, Rows& destinations) const;
+    std::vector<int> exchangeIds(MpiCpuData& data, const Rows& exports, std::vector<int>& counts, bool repair);
+    void buildSnapshot(MpiCpuData& data);
+    bool repairSnapshot(MpiCpuData& data, Slots& oldSlots, std::vector<int>& oldIds);
+    void selectActive(MpiCpuData& data, bool rebuilt, bool changed);
+    void exchangePositions(MpiCpuData& data);
     void remapPairs(const std::vector<int>& oldIds, int oldOwned, std::vector<int>& search);
     void appendPairs(const MpiCpuData& data, const std::vector<int>& search);
     struct RetainedRange {
@@ -41,7 +49,11 @@ private:
     bool dirty = true, moved = false;
     size_t generation = 0;
     std::vector<RetainedRange> retained;
-    std::vector<int> sendCounts, recvCounts, sendOffsets, recvOffsets, sendIndices;
+    std::vector<int> peers, recvCounts;
+    Rows sendRows;
+    MpiExchange countExchange, active;
+    std::vector<int> sendIndices, recvIndices;
+    std::vector<Vec3> sendBuffer, recvBuffer;
     // Last list's global IDs and unwrapped build coordinates, owned then halo.
     std::vector<int> ids;
     std::vector<Vec3> reference, ghostPositions, ghostForces;

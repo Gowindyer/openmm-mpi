@@ -153,7 +153,8 @@ void run(int argc, char** argv, int rank, int ranks) {
              << "finalEnergyPerTile,wall_s,owned,ghosts,bondGhosts,candidates,builds,bondBuilds,pairs,migrants,ghostBytes,reverseBytes,calls,"
              << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
              << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes,"
-             << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes" << endl;
+             << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes,activeGhosts,haloPeers,haloIdBytes,haloMaskBytes,"
+             << "snapshotExtraBytes,haloMessages,migrationWindows" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
@@ -198,10 +199,13 @@ void run(int argc, char** argv, int rank, int ranks) {
             auto limits = minmax_element(p.workerPairs.begin(), p.workerPairs.end());
             row.insert(row.end(), {double(d.repairs-repairs), double(d.searchedRows-searchedRows),
                                    double(p.referenceVectors*sizeof(Vec3)), double(*limits.first), double(*limits.second),
-                                   double(p.peakWorkerForceBytes)});
+                                   double(p.peakWorkerForceBytes), double(d.activeGhosts), double(d.haloPeers),
+                                   double(p.haloIds*sizeof(int)), double(p.haloMaskBytes),
+                                   double(p.snapshotExtraVectors*sizeof(Vec3)), double(p.haloMessages),
+                                   double(p.migrationWindows)});
         }
         else
-            row.insert(row.end(), 6, 0);
+            row.insert(row.end(), 13, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
         double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);
