@@ -146,7 +146,20 @@ void testMotion(MpiCpuPlatform& platform, int rank, int size, bool mixed) {
         verify(groups);
     check(platform.getPairDiagnostics(mpi).bondBuilds == 1, "Rebuilt routes on group change");
     for (int step = 0; step < 12; step++) {
+        // Two separate windows check that no counters leak across a restart.
+        if (step < 2)
+            platform.startProfiling(mpi);
         verlet.step(1);
+        if (step < 2) {
+            auto p = platform.stopProfiling(mpi);
+            const auto& stats = platform.getPairDiagnostics(mpi);
+            check(p.calls > 0 && p.pairs == stats.evaluated.size(), "Incorrect profiled interaction count");
+            unsigned long long totals[] = {p.ghostVectors, p.reverseVectors, p.migrants};
+            MPI_Allreduce(MPI_IN_PLACE, totals, 3, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            check(totals[0] == totals[1], "Unmatched forward and reverse payloads");
+            check((totals[0] != 0) == (size > 1), "Unexpected remote payload");
+            check((totals[2] != 0) == (size > 1 && step == 0), "Incorrect profiled migration count");
+        }
         if (rank == 0) {
             referenceVerlet.step(1);
             cpuVerlet.step(1);

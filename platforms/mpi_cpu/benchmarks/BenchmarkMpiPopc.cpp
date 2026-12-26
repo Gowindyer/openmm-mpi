@@ -1,0 +1,212 @@
+#include "MpiCpuPlatform.h"
+#include "openmm/Context.h"
+#include "openmm/CustomNonbondedForce.h"
+#include "openmm/HarmonicAngleForce.h"
+#include "openmm/HarmonicBondForce.h"
+#include "openmm/System.h"
+#include "openmm/VerletIntegrator.h"
+#include "openmm/serialization/XmlSerializer.h"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+
+using namespace OpenMM;
+using namespace std;
+
+namespace {
+constexpr int beads = 640;
+constexpr int pairsPerTile = 19596;
+
+void require(bool ok, const string& message) {
+    if (!ok)
+        throw runtime_error(message);
+}
+
+// Append copies to the original System to preserve the expression, globals,
+// table, force groups, exclusions and periodicity of the pinned fixture.
+void tile(System& system, int side, vector<Vec3>& positions) {
+    require(system.getNumParticles() == beads && system.getNumForces() == 3, "Unexpected POPC System");
+    auto& bonds = dynamic_cast<HarmonicBondForce&>(system.getForce(0));
+    auto& angles = dynamic_cast<HarmonicAngleForce&>(system.getForce(1));
+    auto& pairs = dynamic_cast<CustomNonbondedForce&>(system.getForce(2));
+    int nb = bonds.getNumBonds(), na = angles.getNumAngles(), ne = pairs.getNumExclusions();
+    require(nb == 512 && na == 384 && ne == 896 && pairs.getNumParticles() == beads, "Unexpected POPC topology");
+    Vec3 a, b, c;
+    system.getDefaultPeriodicBoxVectors(a, b, c);
+    system.setDefaultPeriodicBoxVectors(a*side, b*side, c);
+    vector<double> values;
+    for (int copy = 1; copy < side*side; copy++) {
+        int offset = beads*copy;
+        Vec3 shift = a*(copy%side)+b*(copy/side);
+        for (int i = 0; i < beads; i++) {
+            system.addParticle(system.getParticleMass(i));
+            pairs.getParticleParameters(i, values);
+            pairs.addParticle(values);
+            if (!positions.empty())
+                positions.push_back(positions[i]+shift);
+        }
+        for (int i = 0; i < nb; i++) {
+            int x, y;
+            double r, k;
+            bonds.getBondParameters(i, x, y, r, k);
+            bonds.addBond(x+offset, y+offset, r, k);
+        }
+        for (int i = 0; i < na; i++) {
+            int x, y, z;
+            double theta, k;
+            angles.getAngleParameters(i, x, y, z, theta, k);
+            angles.addAngle(x+offset, y+offset, z+offset, theta, k);
+        }
+        for (int i = 0; i < ne; i++) {
+            int x, y;
+            pairs.getExclusionParticles(i, x, y);
+            pairs.addExclusion(x+offset, y+offset);
+        }
+    }
+}
+
+void run(int argc, char** argv, int rank, int ranks) {
+    require(argc == 10, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, x drift and CPU threads (0 for MPI)");
+    Platform::loadPluginLibrary(argv[1]);
+    Platform::loadPluginLibrary(argv[2]);
+    string directory = argv[3];
+    int side = stoi(argv[4]), warmup = stoi(argv[5]), steps = stoi(argv[6]), repeats = stoi(argv[7]);
+    double drift = stod(argv[8]);
+    int threads = stoi(argv[9]);
+    require(side > 0 && side <= 128 && warmup > 0 && steps > 0 && repeats > 0 && isfinite(drift), "Invalid workload");
+    require(threads >= 0 && (threads == 0 || ranks == 1), "Run CPU with a single rank");
+    ifstream xml(directory+"/system.xml");
+    require(bool(xml), "Cannot read system.xml");
+    unique_ptr<System> system(XmlSerializer::deserialize<System>(xml));
+    double refEnergy = 0;
+    vector<Vec3> positions, refForces;
+    if (rank == 0) {
+        ifstream input(directory+"/full_frames.txt");
+        require(bool(input), "Run prepare_popc.py first");
+        input.exceptions(ios::badbit | ios::failbit);
+        string label;
+        input >> label;
+        require(label == "input", "Unexpected POPC input frame");
+        positions.reserve(side*side*beads);
+        positions.resize(beads);
+        refForces.resize(beads);
+        for (auto& p : positions)
+            input >> p[0] >> p[1] >> p[2];
+        for (int mask = 2; mask <= 14; mask += 2) {
+            int saved;
+            input >> saved >> refEnergy;
+            require(saved == mask, "Unexpected POPC force mask");
+            for (auto& f : refForces)
+                input >> f[0] >> f[1] >> f[2];
+        }
+    }
+    tile(*system, side, positions);
+    vector<Vec3> velocities(positions.size(), Vec3(drift, 0, 0));
+    auto& mpi = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
+    auto& platform = Platform::getPlatformByName(threads ? "CPU" : "MpiCpu");
+    map<string, string> properties;
+    if (threads)
+        properties["Threads"] = to_string(threads);
+    VerletIntegrator verlet(0.001);
+    Context context(*system, verlet, platform, properties);
+    context.setPositions(positions);
+    double energyError = 0, forceError = 0;
+    {
+        if (!threads)
+            mpi.startProfiling(context);
+        State initial = context.getState(State::Forces | State::Energy);
+        if (!threads) {
+            unsigned long long count = mpi.stopProfiling(context).pairs;
+            MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            require(count == (unsigned long long) pairsPerTile*side*side, "Incorrect pair coverage across tiles");
+        }
+        if (rank == 0) {
+            energyError = abs(initial.getPotentialEnergy()/(side*side)-refEnergy);
+            require(initial.getForces().size() == positions.size(), "Incomplete initial forces");
+            for (size_t i = 0; i < positions.size(); i++)
+                for (int j = 0; j < 3; j++) {
+                    double delta = abs(initial.getForces()[i][j]-refForces[i%beads][j]);
+                    require(isfinite(delta), "Nonfinite tiled force");
+                    forceError = max(forceError, delta);
+                }
+            // CPU evaluates the pair term in single precision on the larger box.
+            require(energyError <= (threads ? 0.01 : 1e-6) && forceError <= (threads ? 0.1 : 1e-5),
+                    "Tiled system mismatch, energy per tile error "+to_string(energyError)+", force error "+to_string(forceError));
+        }
+    }
+    if (rank == 0)
+        cout << "platform,tiles,particles,ranks,threads,drift,warmup,steps,repeat,rank,initialEnergyErrorPerTile,initialForceError,"
+             << "finalEnergyPerTile,wall_s,owned,ghosts,bondGhosts,candidates,builds,bondBuilds,pairs,migrants,ghostBytes,reverseBytes,calls,"
+             << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
+             << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s" << endl;
+    for (int repeat = 0; repeat < repeats; repeat++) {
+        context.setTime(0);
+        context.setStepCount(0);
+        context.setPositions(positions);
+        context.setVelocities(velocities);
+        verlet.step(warmup);
+        int builds = 0, bondBuilds = 0;
+        if (!threads) {
+            const auto& d = mpi.getPairDiagnostics(context);
+            builds = d.builds;
+            bondBuilds = d.bondBuilds;
+            mpi.startProfiling(context);
+        }
+        MPI_Barrier(MPI_COMM_WORLD);
+        double start = MPI_Wtime();
+        verlet.step(steps);
+        double wall = MPI_Wtime()-start;
+        vector<double> row{wall};
+        MpiProfile p;
+        if (!threads) {
+            p = mpi.stopProfiling(context);
+            const auto& d = mpi.getPairDiagnostics(context);
+            row.insert(row.end(), {double(mpi.getOwnedIds(context).size()), double(d.ghosts), double(d.bondGhosts),
+                       double(d.candidates), double(d.builds-builds), double(d.bondBuilds-bondBuilds), double(p.pairs),
+                       double(p.migrants), double(p.ghostVectors*sizeof(Vec3)), double(p.reverseVectors*sizeof(Vec3)), double(p.calls)});
+            double accounted = accumulate(p.seconds.begin(), p.seconds.end(), 0.0);
+            require(p.calls > 0 && accounted <= wall+1e-7 && *min_element(p.seconds.begin(), p.seconds.end()) >= -1e-7,
+                    "Inconsistent MPI phase timers");
+        }
+        else {
+            row.push_back(system->getNumParticles());
+            row.resize(12, 0);
+        }
+        row.insert(row.end(), p.seconds.begin(), p.seconds.end());
+        vector<double> rows(row.size()*ranks);
+        MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);
+        require(isfinite(endEnergy), "Nonfinite final energy");
+        if (rank == 0)
+            for (int r = 0; r < ranks; r++) {
+                cout << setprecision(15) << platform.getName() << "," << side << "," << system->getNumParticles()
+                     << "," << ranks << "," << max(1, threads) << "," << drift << "," << warmup << "," << steps
+                     << "," << repeat << "," << r << "," << energyError << "," << forceError << "," << endEnergy;
+                for (size_t i = 0; i < row.size(); i++)
+                    cout << "," << rows[r*row.size()+i];
+                cout << endl;
+            }
+    }
+}
+}
+
+int main(int argc, char** argv) {
+    int provided, rank, size;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    try {
+        run(argc, argv, rank, size);
+    }
+    catch (const exception& e) {
+        cerr << "Rank " << rank << ": " << e.what() << endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+        return 1;
+    }
+    MPI_Finalize();
+    return 0;
+}

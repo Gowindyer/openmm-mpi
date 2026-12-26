@@ -248,3 +248,9 @@ against independent Reference and one-thread CPU trajectories.
 | Velocity component (nm/ps) | 1e-9 | 1e-6 |
 
 Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.
+
+### Scaling and communication
+
+The [tiled iSoLF benchmark](benchmarks/README.md) runs the same fixed-box
+workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
+payload counts and tests of interactions across tile boundaries.

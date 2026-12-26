@@ -49,7 +49,7 @@ void MpiBonded::updateOwners(MpiCpuData& data, const vector<MpiCpuData::Particle
     // new owner, but only its destination needs the complete particle state.
     int n = arrivals.size();
     vector<int> counts(data.size), offsets(data.size);
-    MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiMigrate, MPI_Allgather, &n, 1, MPI_INT, counts.data(), 1, MPI_INT, data.comm);
     exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
     int total = offsets.back()+counts.back();
     if (total == 0)
@@ -58,7 +58,8 @@ void MpiBonded::updateOwners(MpiCpuData& data, const vector<MpiCpuData::Particle
     vector<int> local(n), moved(total);
     for (int i = 0; i < n; i++)
         local[i] = arrivals[i].id;
-    MPI_Allgatherv(local.data(), n, MPI_INT, moved.data(), counts.data(), offsets.data(), MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiMigrate, MPI_Allgatherv, local.data(), n, MPI_INT,
+                      moved.data(), counts.data(), offsets.data(), MPI_INT, data.comm);
     for (int r = 0; r < data.size; r++)
         for (int i = 0; i < counts[r]; i++)
             owners[moved[offsets[r]+i]] = r;
@@ -66,6 +67,7 @@ void MpiBonded::updateOwners(MpiCpuData& data, const vector<MpiCpuData::Particle
 }
 
 void MpiBonded::buildRoutes(MpiCpuData& data) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Routes);
     // Visit only the interactions anchored here. Keep endpoint order for the
     // Reference minimum-image convention at exactly half a box length.
     const int n = data.owned.size();
@@ -90,10 +92,11 @@ void MpiBonded::buildRoutes(MpiCpuData& data) {
     // Requests travel in the opposite direction from coordinates.
     for (int r = 0; r < data.size; r++)
         recvCounts[r] = requests[r].size();
-    MPI_Alltoall(recvCounts.data(), 1, MPI_INT, sendCounts.data(), 1, MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoall, recvCounts.data(), 1, MPI_INT,
+                      sendCounts.data(), 1, MPI_INT, data.comm);
     long long sends = accumulate(sendCounts.begin(), sendCounts.end(), 0LL);
     int overflow = sends > numeric_limits<int>::max();
-    MPI_Allreduce(MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Allreduce, MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, data.comm);
     if (overflow)
         throw OpenMMException("MpiCpu bonded exchange exceeds the MPI count limit");
     exclusive_scan(sendCounts.begin(), sendCounts.end(), sendOffsets.begin(), 0);
@@ -105,8 +108,8 @@ void MpiBonded::buildRoutes(MpiCpuData& data) {
             ids.push_back(id);
         }
     sendIndices = vector<int>(sends);
-    MPI_Alltoallv(ids.data(), recvCounts.data(), recvOffsets.data(), MPI_INT,
-                  sendIndices.data(), sendCounts.data(), sendOffsets.data(), MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoallv, ids.data(), recvCounts.data(), recvOffsets.data(), MPI_INT,
+                      sendIndices.data(), sendCounts.data(), sendOffsets.data(), MPI_INT, data.comm);
     for (int& id : sendIndices)
         id = slots.at(id);
     for (auto& list : tasks)
@@ -126,17 +129,21 @@ void MpiBonded::buildRoutes(MpiCpuData& data) {
 }
 
 void MpiBonded::prepare(MpiCpuData& data, bool includeForces) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
     if (dirty)
         buildRoutes(data);
     for (size_t i = 0; i < sendIndices.size(); i++)
         buffer[i] = data.owned[sendIndices[i]].position;
-    MPI_Alltoallv(buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
-                  ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
+    if (data.profile.enabled)
+        data.profile.ghostVectors += buffer.size();
+    data.profile.call(MpiProfile::MpiGhost, MPI_Alltoallv, buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
+                      ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
     if (includeForces)
         fill(ghostForces.begin(), ghostForces.end(), Vec3());
 }
 
 void MpiBonded::compute(MpiCpuData& data, int force, bool periodic, bool includeForces, bool includeEnergy) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Bonded);
     const int n = data.owned.size();
     auto position = [&](int i) -> const Vec3& {
         return i < n ? data.owned[i].position : ghostPositions[i-n];
@@ -202,8 +209,11 @@ void MpiBonded::compute(MpiCpuData& data, int force, bool periodic, bool include
 }
 
 void MpiBonded::returnForces(MpiCpuData& data) {
-    MPI_Alltoallv(ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
-                  buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
+    MpiProfile::Timer timer(data.profile, MpiProfile::Reverse);
+    if (data.profile.enabled)
+        data.profile.reverseVectors += ghostForces.size();
+    data.profile.call(MpiProfile::MpiReverse, MPI_Alltoallv, ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
+                      buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
     for (size_t i = 0; i < sendIndices.size(); i++)
         data.forces[sendIndices[i]] += buffer[i];
 }

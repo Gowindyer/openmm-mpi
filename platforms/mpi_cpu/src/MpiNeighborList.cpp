@@ -27,7 +27,8 @@ MpiNeighborList::MpiNeighborList(double cutoff, double cellScale) :
         skin(0.2*cutoff), radius(cutoff+skin), cellScale(cellScale) {
 }
 
-void MpiNeighborList::buildRoutes(const MpiCpuData& data) {
+void MpiNeighborList::buildRoutes(MpiCpuData& data) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Routes);
     // An expanded slab may reach several ranks or wrap to the same rank
     // twice. Enumerate at most one period of destinations for each particle.
     const int size = data.size;
@@ -50,11 +51,12 @@ void MpiNeighborList::buildRoutes(const MpiCpuData& data) {
     recvOffsets.resize(size);
     for (int r = 0; r < size; r++)
         sendCounts[r] = exports[r].size();
-    MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoall, sendCounts.data(), 1, MPI_INT,
+                      recvCounts.data(), 1, MPI_INT, data.comm);
     long long sends = accumulate(sendCounts.begin(), sendCounts.end(), 0LL);
     long long receives = accumulate(recvCounts.begin(), recvCounts.end(), 0LL);
     int overflow = sends > numeric_limits<int>::max() || receives+data.owned.size() > numeric_limits<int>::max();
-    MPI_Allreduce(MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Allreduce, MPI_IN_PLACE, &overflow, 1, MPI_INT, MPI_MAX, data.comm);
     if (overflow)
         throw OpenMMException("MpiCpu halo exceeds the MPI count limit");
     exclusive_scan(sendCounts.begin(), sendCounts.end(), sendOffsets.begin(), 0);
@@ -68,8 +70,8 @@ void MpiNeighborList::buildRoutes(const MpiCpuData& data) {
     ghostIds = vector<int>(receives);
     ghostPositions = vector<Vec3>(receives);
     ghostForces = vector<Vec3>(receives);
-    MPI_Alltoallv(ids.data(), sendCounts.data(), sendOffsets.data(), MPI_INT,
-                  ghostIds.data(), recvCounts.data(), recvOffsets.data(), MPI_INT, data.comm);
+    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoallv, ids.data(), sendCounts.data(), sendOffsets.data(), MPI_INT,
+                      ghostIds.data(), recvCounts.data(), recvOffsets.data(), MPI_INT, data.comm);
 }
 
 Vec3 MpiNeighborList::displacement(const MpiCpuData& data, const Pair& pair) const {
@@ -134,6 +136,7 @@ void MpiNeighborList::buildPairs(const MpiCpuData& data) {
 }
 
 void MpiNeighborList::prepare(MpiCpuData& data, bool includeForces) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
     int rebuild = dirty;
     if (!dirty)
         for (size_t i = 0; i < data.owned.size(); i++) {
@@ -143,15 +146,18 @@ void MpiNeighborList::prepare(MpiCpuData& data, bool includeForces) {
                 break;
             }
         }
-    MPI_Allreduce(MPI_IN_PLACE, &rebuild, 1, MPI_INT, MPI_MAX, data.comm);
+    data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &rebuild, 1, MPI_INT, MPI_MAX, data.comm);
     if (rebuild)
         buildRoutes(data);
     vector<Vec3> positions(sendIndices.size());
     for (size_t i = 0; i < positions.size(); i++)
         positions[i] = data.owned[sendIndices[i]].position;
-    MPI_Alltoallv(positions.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
-                  ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
+    if (data.profile.enabled)
+        data.profile.ghostVectors += positions.size();
+    data.profile.call(MpiProfile::MpiGhost, MPI_Alltoallv, positions.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
+                      ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
     if (rebuild) {
+        MpiProfile::Timer build(data.profile, MpiProfile::Neighbors);
         buildPairs(data);
         reference = vector<Vec3>(data.owned.size());
         for (size_t i = 0; i < reference.size(); i++)
@@ -166,10 +172,13 @@ void MpiNeighborList::prepare(MpiCpuData& data, bool includeForces) {
 }
 
 void MpiNeighborList::returnForces(MpiCpuData& data) {
+    MpiProfile::Timer timer(data.profile, MpiProfile::Reverse);
     // Reverse the exact exchange, preserving the order within each source rank.
     vector<Vec3> returned(sendIndices.size());
-    MPI_Alltoallv(ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
-                  returned.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
+    if (data.profile.enabled)
+        data.profile.reverseVectors += ghostForces.size();
+    data.profile.call(MpiProfile::MpiReverse, MPI_Alltoallv, ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
+                      returned.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
     for (size_t i = 0; i < returned.size(); i++)
         data.forces[sendIndices[i]] += returned[i];
 }
