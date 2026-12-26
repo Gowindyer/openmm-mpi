@@ -114,7 +114,16 @@ public:
         data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
         if (invalid)
             throw OpenMMException("Nonfinite MpiCpu particle state");
+        // All reverse transfers and integration are complete. Commit new
+        // cuts before the single migration to the final owner.
+        bool changed = data.balance.update(data, dt);
+        double start = changed && data.profile.enabled ? MPI_Wtime() : 0;
+        auto migrants = data.profile.migrants;
         data.migrate();
+        if (changed && data.profile.enabled) {
+            data.profile.balanceMigrationSeconds += MPI_Wtime()-start;
+            data.profile.balanceMigrants += data.profile.migrants-migrants;
+        }
         data.time += dt;
         data.step++;
     }
@@ -156,6 +165,7 @@ public:
         if (mismatch)
             throw OpenMMException("MpiCpu force requests or global parameters differ across ranks, are nonfinite or exceed kernel range");
         data.potential = 0;
+        data.balance.beginForce(data, (groups & data.neighborGroups) != 0);
         data.workerFailed = false;
         data.clearWorkerForces = includeForces;
         fill(data.diagnostics.workerPairs.begin(), data.diagnostics.workerPairs.end(), 0);

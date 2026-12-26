@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <unordered_set>
 
 using namespace OpenMM;
@@ -107,7 +108,8 @@ struct Worker {
     unique_ptr<CpuCustomNonbondedVector> batch;
     vector<array<int, 3>> trace;
     double potential;
-    size_t evaluated;
+    size_t evaluated, earlyPairs;
+    unsigned long long* hits = nullptr;
     bool failed;
 };
 
@@ -175,13 +177,16 @@ public:
         auto& list = *data.neighbors;
         if (generation != list.getGeneration())
             updateExclusions(data);
-        for (auto& worker : workers) {
+        for (size_t i = 0; i < workers.size(); i++) {
+            auto& worker = workers[i];
+            worker.hits = data.balance.sampling ? data.balance.work[i].data() : nullptr;
             if (data.recordPairs)
                 worker.trace.clear();
             else if (!worker.trace.empty())
                 vector<array<int, 3>>().swap(worker.trace);
             worker.potential = 0;
             worker.evaluated = 0;
+            worker.earlyPairs = 0;
             worker.failed = false;
             for (const auto& global : worker.globals) {
                 double value = context.getParameter(global.first);
@@ -191,14 +196,30 @@ public:
                     worker.expressions.setVariable(global.second, value);
             }
         }
-        const size_t count = list.getPairs().size();
-        if (!data.pool)
-            computeRange(data, workers[0], nullptr, 0, count, includeForces, includeEnergy);
+        MpiNeighborList::PositionExchange halo(data);
+        const size_t early = halo.end-halo.begin;
+        const size_t count = list.getPairs().size()-early;
+        if (!data.pool) {
+            if (early) {
+                computeRange(data, workers[0], nullptr, halo.begin, halo.end, includeForces, includeEnergy);
+                workers[0].earlyPairs = workers[0].evaluated;
+                halo.finish();
+                computeRange(data, workers[0], nullptr, 0, halo.begin, includeForces, includeEnergy);
+            }
+            computeRange(data, workers[0], nullptr, halo.end, list.getPairs().size(), includeForces, includeEnergy);
+        }
         else {
             // Give every worker an initial chunk, then let faster workers
             // claim more work. MPI and all profiling clocks stay on the host.
             const size_t block = min<size_t>(4096, max<size_t>(8, count/(16*workers.size())));
             atomic<size_t> next(block*workers.size());
+            // The controlling thread drives MPI progress while workers
+            // evaluate disjoint owned-only ranges. Publish the unpacked
+            // positions before any worker takes a potentially remote block.
+            mutex positions;
+            unique_lock<mutex> gate(positions, defer_lock);
+            if (early)
+                gate.lock();
             data.pool->execute([&](ThreadPool&, int thread) {
                 auto& worker = workers[thread];
                 try {
@@ -208,13 +229,32 @@ public:
                             vector<Vec3>().swap(buffer);
                         buffer.assign(list.getNumSlots(), Vec3());
                     }
-                    for (size_t start = thread*block; start < count; start = next.fetch_add(block, memory_order_relaxed))
-                        computeRange(data, worker, buffer.data(), start, min(start+block, count), includeForces, includeEnergy);
+                    if (early) {
+                        size_t first = halo.begin+early*thread/workers.size();
+                        size_t last = halo.begin+early*(thread+1)/workers.size();
+                        computeRange(data, worker, buffer.data(), first, last, includeForces, includeEnergy);
+                        worker.earlyPairs = worker.evaluated;
+                        // Acquire and release only once, outside the block loop.
+                        lock_guard<mutex> ready(positions);
+                    }
+                    // Map the remaining logical blocks around the interval
+                    // already computed. At most one block straddles the gap.
+                    for (size_t start = thread*block; start < count; start = next.fetch_add(block, memory_order_relaxed)) {
+                        size_t end = min(start+block, count);
+                        if (start < halo.begin)
+                            computeRange(data, worker, buffer.data(), start, min(end, halo.begin), includeForces, includeEnergy);
+                        if (end > halo.begin)
+                            computeRange(data, worker, buffer.data(), max(start, halo.begin)+early, end+early, includeForces, includeEnergy);
+                    }
                 }
                 catch (...) {
                     worker.failed = true;
                 }
             });
+            if (early) {
+                halo.finish();
+                gate.unlock();
+            }
             data.pool->waitForThreads();
             data.clearWorkerForces = false;
         }
@@ -225,6 +265,7 @@ public:
             data.diagnostics.workerPairs[i] += worker.evaluated;
             if (data.profile.enabled) {
                 data.profile.pairs += worker.evaluated;
+                data.profile.earlyPairs += worker.earlyPairs;
                 data.profile.workerPairs[i] += worker.evaluated;
             }
             if (data.recordPairs)
@@ -276,6 +317,8 @@ private:
             int a = data.owned[pair.first].id;
             int b = list.secondId(pair.second);
             evaluated++;
+            if (worker.hits)
+                worker.hits[pair.first]++;
             if (data.recordPairs)
                 worker.trace.push_back({index, a, b});
             double r = sqrt(r2);
@@ -357,6 +400,8 @@ private:
             if (r2 >= cutoff*cutoff)
                 continue;
             int a = data.owned[p.first].id, b = list.secondId(p.second);
+            if (worker.hits)
+                worker.hits[p.first]++;
             if (data.recordPairs)
                 worker.trace.push_back({index, a, b});
             slots[used] = p;

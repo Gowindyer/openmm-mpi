@@ -1,5 +1,6 @@
 #include "MpiNeighborList.h"
 #include "openmm/OpenMMException.h"
+#include "openmm/internal/ThreadPool.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -28,9 +29,21 @@ void MpiNeighborList::initializePeers(MpiCpuData& data) {
     // Reserve a symmetric stencil for count discovery, even on empty ranks.
     double span = (radius+skin)/data.box[0][0]*data.size;
     int layers = min(data.size/2, 1+int(floor(span)));
+    peers.clear();
     for (int r = 0; r < data.size; r++) {
         int d = abs(r-data.rank);
-        if (d && min(d, data.size-d) <= layers)
+        if (!d)
+            continue;
+        if (data.balance.active()) {
+            // The stencil must be symmetric, including across the seam.
+            // Thin slabs can reach past several other ranks.
+            int a = min(r, data.rank), b = max(r, data.rank);
+            double direct = data.balance.boundary(b)-data.balance.boundary(a+1);
+            double wrap = 1-data.balance.boundary(b+1)+data.balance.boundary(a);
+            if (min(direct, wrap) <= (radius+skin)/data.box[0][0]+8*numeric_limits<double>::epsilon())
+                peers.push_back(r);
+        }
+        else if (min(d, data.size-d) <= layers)
             peers.push_back(r);
     }
     vector<int> counts(peers.size(), 1), indices(peers.size());
@@ -48,9 +61,15 @@ void MpiNeighborList::route(const MpiCpuData& data, const Vec3& position, int in
     double x = fmod(position[0], length);
     if (x < 0)
         x += length;
-    double reach = (radius+0.5*skin)/length;
-    long long first = (long long) floor((x/length-reach)*data.size);
-    long long last = (long long) floor((x/length+reach)*data.size);
+    double reach = getSnapshotRadius()/length;
+    auto slabAt = [&](double fraction) -> long long {
+        if (!data.balance.active())
+            return (long long) floor(fraction*data.size);
+        long long period = (long long) floor(fraction);
+        return period*data.size+data.balance.slab(fraction-period);
+    };
+    long long first = slabAt(x/length-reach);
+    long long last = slabAt(x/length+reach);
     for (long long slab = first; slab <= last && slab < first+data.size; slab++) {
         int dest = (slab%data.size+data.size)%data.size;
         if (dest != data.rank) {
@@ -71,9 +90,9 @@ vector<int> MpiNeighborList::exchangeIds(MpiCpuData& data, const Rows& exports, 
     long long nrecv = accumulate(counts.begin(), counts.end(), 0LL);
     // During repair the old routes plus the additions bound the final
     // export count. The snapshot itself stores each global ID at most once.
-    // All slabs have the same stencil degree, so a global upper bound
-    // usually rules out overflow without another synchronization.
-    if (2LL*data.count*peers.size() > numeric_limits<int>::max()) {
+    // Use a rank-independent bound even for unequal stencil degrees.
+    int bound = data.balance.active() ? data.size-1 : int(peers.size());
+    if (2LL*data.count*bound > numeric_limits<int>::max()) {
         long long limit = nsend;
         if (repair)
             for (const auto& row : sendRows)
@@ -98,7 +117,7 @@ vector<int> MpiNeighborList::exchangeIds(MpiCpuData& data, const Rows& exports, 
 
 void MpiNeighborList::buildSnapshot(MpiCpuData& data) {
     MpiProfile::Timer timer(data.profile, MpiProfile::Routes);
-    if (generation == 0)
+    if (generation == 0 || data.balance.active())
         initializePeers(data);
     sendRows = Rows(peers.size());
     int n = data.owned.size();
@@ -201,9 +220,26 @@ void MpiNeighborList::selectActive(MpiCpuData& data, bool rebuilt, bool changed)
     const int n = data.owned.size();
     vector<unsigned char> used(ghostPositions.size());
     if (changed) {
-        for (const auto& pair : pairs)
-            if (pair.second >= n)
-                used[pair.second-n] = 1;
+        // Find a contiguous run of owned pairs during the existing scan.
+        // Leave the list and its cached exclusion indices in their original
+        // order. Bound the initial work to one normal chunk per worker.
+        localBegin = localEnd = 0;
+        size_t start = 0;
+        const size_t limit = size_t(4096)*(data.pool ? data.pool->getNumThreads() : 1);
+        auto consider = [&](size_t stop) {
+            if (stop-start > localEnd-localBegin && localEnd-localBegin < limit) {
+                localBegin = start;
+                localEnd = min(stop, start+limit);
+            }
+        };
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (pairs[i].second >= n) {
+                used[pairs[i].second-n] = 1;
+                consider(i);
+                start = i+1;
+            }
+        }
+        consider(pairs.size());
     }
     else {
         for (int slot : recvIndices)
@@ -241,16 +277,49 @@ void MpiNeighborList::selectActive(MpiCpuData& data, bool rebuilt, bool changed)
     }
 }
 
-void MpiNeighborList::exchangePositions(MpiCpuData& data) {
-    for (size_t i = 0; i < sendIndices.size(); i++)
-        sendBuffer[i] = data.owned[sendIndices[i]].position;
-    active.exchange(data, MpiProfile::MpiGhost, MpiExchange::HaloPositions, sendBuffer.data(), recvBuffer.data(), data.vecType);
-    for (size_t i = 0; i < recvIndices.size(); i++)
-        ghostPositions[recvIndices[i]] = recvBuffer[i];
-    if (data.profile.enabled) {
-        data.profile.ghostVectors += sendIndices.size();
-        data.profile.haloMessages += active.outgoing();
+MpiNeighborList::PositionExchange::PositionExchange(MpiCpuData& data) : data(data) {
+    auto& list = *data.neighbors;
+    if (!list.refresh)
+        return;
+    list.refresh = false;
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
+    for (size_t i = 0; i < list.sendIndices.size(); i++)
+        list.sendBuffer[i] = data.owned[list.sendIndices[i]].position;
+    {
+        MpiProfile::Timer mpi(data.profile, MpiProfile::MpiGhost);
+        list.active.post(data, MpiExchange::HaloPositions, list.sendBuffer.data(), list.recvBuffer.data(), data.vecType);
     }
+    pending = true;
+    if (data.overlapHalo && list.localBegin != list.localEnd) {
+        begin = list.localBegin;
+        end = list.localEnd;
+    }
+    if (data.profile.enabled) {
+        data.profile.ghostVectors += list.sendIndices.size();
+        data.profile.haloMessages += list.active.outgoing();
+        data.profile.haloRefreshes++;
+        data.profile.overlapSteps += end > begin;
+        data.profile.earlyCandidates += end-begin;
+    }
+    if (begin == end)
+        finish();
+}
+
+void MpiNeighborList::PositionExchange::finish() {
+    if (!pending)
+        return;
+    auto& list = *data.neighbors;
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
+    double before = data.profile.seconds[MpiProfile::MpiGhost];
+    {
+        MpiProfile::Timer mpi(data.profile, MpiProfile::MpiGhost);
+        list.active.wait(data);
+    }
+    if (data.profile.enabled)
+        data.profile.haloWait += data.profile.seconds[MpiProfile::MpiGhost]-before;
+    for (size_t i = 0; i < list.recvIndices.size(); i++)
+        list.ghostPositions[list.recvIndices[i]] = list.recvBuffer[i];
+    pending = false;
 }
 
 void MpiNeighborList::returnForces(MpiCpuData& data) {

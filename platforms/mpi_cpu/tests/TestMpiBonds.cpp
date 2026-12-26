@@ -6,6 +6,7 @@
 #include "openmm/System.h"
 #include "openmm/VerletIntegrator.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <set>
@@ -73,6 +74,43 @@ namespace {
 void check(bool ok, const string& message) {
     if (!ok)
         throw runtime_error(message);
+}
+
+// All tasks are anchored in one unsplittable bin. Check the exact weights
+// with remote endpoints and ensure the improvement guard rejects a move.
+void testBondedBalance(MpiCpuPlatform& platform, int rank, int size) {
+    if (size == 1)
+        return;
+    System system;
+    system.setDefaultPeriodicBoxVectors(Vec3(6, 0, 0), Vec3(0, 5, 0), Vec3(0, 0, 4));
+    vector<Vec3> pos;
+    for (int i = 0; i < 4*size; i++) {
+        system.addParticle(1);
+        if (rank == 0)
+            pos.emplace_back((i/4+0.4)*6/size, i%4, 1);
+    }
+    auto* bonds = new HarmonicBondForce();
+    system.addForce(bonds);
+    bonds->setForceGroup(1);
+    for (int i = 0; i < 12; i++)
+        bonds->addBond(5, 0, 1.2, 0.5);
+    auto* angles = new HarmonicAngleForce();
+    system.addForce(angles);
+    angles->setForceGroup(2);
+    for (int i = 0; i < 20; i++)
+        angles->addAngle(4, 2, 7, 1.1, 0.5);
+    VerletIntegrator verlet(0.0001);
+    Context mpi(system, verlet, platform, {{"LoadBalance", "PairWork"}, {"BalanceInterval", "1"}});
+    mpi.setPositions(pos);
+    for (int mask : {-1, 2, 4}) {
+        verlet.setIntegrationForceGroups(mask);
+        verlet.step(1);
+        const auto& d = platform.getPairDiagnostics(mpi);
+        int tasks = (mask & 2 ? 12 : 0)+(mask & 4 ? 20 : 0);
+        double expected = (4+tasks)*double(size)/(4*size+tasks);
+        check(abs(d.imbalanceBefore-expected) < 1e-12 && d.imbalanceAfter == d.imbalanceBefore &&
+              d.rebalances == 0, "Incorrect bonded weight or unnecessary repartition");
+    }
 }
 
 void testMotion(MpiCpuPlatform& platform, int rank, int size, bool mixed) {
@@ -374,6 +412,7 @@ void testBondPreflight(MpiCpuPlatform& platform, int rank, int size) {
 }
 
 void testMpiBonds(MpiCpuPlatform& platform, int rank, int size) {
+    testBondedBalance(platform, rank, size);
     testBondPreflight(platform, rank, size);
     testAnglePreflight(platform, rank, size);
     testAngles(platform, rank, size);

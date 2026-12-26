@@ -216,8 +216,12 @@ void MpiNeighborList::prepare(MpiCpuData& data, bool includeForces) {
         selectActive(data, action == Rebuild, changed);
         dirty = moved = false;
     }
-    if (action != Rebuild)
-        exchangePositions(data);
+    // A full snapshot already carried current coordinates. All ranks must
+    // agree on deferral, even ranks with only sends or no independent pairs.
+    refresh = action != Rebuild && (active.outgoing() || active.incoming());
+    if (refresh && !data.overlapHalo) {
+        PositionExchange immediate(data);
+    }
     if (includeForces)
         ghostForces.assign(ghostPositions.size(), Vec3());
 }

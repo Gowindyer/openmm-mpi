@@ -8,7 +8,8 @@ from pathlib import Path
 from statistics import mean, median
 
 
-CONFIG = ("platform", "kernel", "tiles", "particles", "ranks", "threads", "drift", "warmup", "steps")
+CONFIG = ("platform", "kernel", "tiles", "particles", "ranks", "threads", "drift", "warmup", "steps",
+          "layout", "loadBalance", "balanceInterval")
 LOCAL = ("nonbonded", "bonded", "neighbors", "routes", "ghost", "reverse", "integrate", "migrate")
 MPI = ("mpiControl", "mpiRoutes", "mpiGhost", "mpiReverse", "mpiMigrate")
 
@@ -20,16 +21,34 @@ def percentile(values, fraction):
     return ordered[lower]+(index-lower)*(ordered[math.ceil(index)]-ordered[lower])
 
 
+def defaults(row):
+    # Read rank logs and summaries from before the kernel and partition selectors.
+    row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+    row.setdefault("layout", "Sheet")
+    row.setdefault("loadBalance", "Off")
+    row.setdefault("balanceInterval", "100")
+
+
 def read(paths):
     runs = defaultdict(lambda: defaultdict(dict))
+    overlap_modes = set()
     for path in paths:
         with path.open(newline="") as source:
             reader = csv.DictReader(source)
             for row in reader:
                 if None in row or None in row.values():
                     raise ValueError(f"Malformed CSV row in {path}")
-                # Original PR7 logs predate the kernel selector.
-                row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+                defaults(row)
+                if (row["layout"] not in ("Sheet", "Cluster", "Even", "Seam", "Mixed")
+                        or row["loadBalance"] not in ("Off", "Particles", "PairWork", "CommunicationAware")
+                        or int(row["balanceInterval"]) < 1
+                        or (row["loadBalance"] != "Off" and
+                            (row["platform"] != "MpiCpu" or "balanceChecks" not in row))):
+                    raise ValueError(f"Invalid partition settings in {path}")
+                if row["platform"] == "MpiCpu":
+                    overlap_modes.add(row.get("overlapHalo", "0"))
+                    if len(overlap_modes) != 1 or not overlap_modes <= {"0", "1"}:
+                        raise ValueError("Summarize each OverlapHalo setting in its own directory")
                 if row["kernel"] not in (("CPU",) if row["platform"] == "CPU" else ("Scalar", "CpuVector")):
                     raise ValueError(f"Invalid kernel in {path}")
                 key = tuple(row[field] for field in CONFIG)
@@ -40,7 +59,7 @@ def read(paths):
                 ranks = runs[key][repeat]
                 if rank in ranks:
                     raise ValueError(f"Duplicate rank {rank} in {key}, repeat {repeat}")
-                values = {k: float(v) for k, v in row.items() if k not in ("platform", "kernel")}
+                values = {k: float(v) for k, v in row.items() if k not in ("platform", "kernel", "layout", "loadBalance")}
                 # PR7 and PR8 searched all owned rows on a rebuild. Ownership
                 # can change within a window, so infer that total globally.
                 values.setdefault("repairs", 0)
@@ -67,7 +86,24 @@ def summarize(key, repeats, phases):
     for repeat, records in sorted(repeats.items()):
         if set(records) != set(range(ranks)):
             raise ValueError(f"Missing ranks in {key}, repeat {repeat}")
-        rows = list(records.values())
+        rows = [records[r] for r in range(ranks)]
+        if mpi and "balanceChecks" in rows[0]:
+            warmup, interval = int(config["warmup"]), int(config["balanceInterval"])
+            checks = (steps+warmup)//interval-warmup//interval
+            if ranks == 1 or config["loadBalance"] == "Off":
+                checks = 0
+            if "balanceInputBytes" in rows[0]:
+                bins = 128*ranks
+                elements = 3*bins+1 if config["loadBalance"] == "CommunicationAware" else bins
+                if any(r["balanceInputBytes"] != checks*8*elements for r in rows):
+                    raise ValueError(f"Invalid histogram payload in {key}")
+            if (any(r["balanceChecks"] != checks or not 0 <= r["rebalances"] <= checks
+                    or r["cutLeft"] >= r["cutRight"] or not 0 <= r["balanceMigrants"] <= r["migrants"]
+                    or min(r["balance_s"], r["balanceMigration_s"], r["finalPairs"]) < 0 for r in rows)
+                    or len({r["rebalances"] for r in rows}) != 1
+                    or rows[0]["cutLeft"] != 0 or rows[-1]["cutRight"] != 1
+                    or any(a["cutRight"] != b["cutLeft"] for a, b in zip(rows, rows[1:]))):
+                raise ValueError(f"Inconsistent balance measurements in {key}")
         if sum(row["owned"] for row in rows) != int(config["particles"]):
             raise ValueError(f"Invalid ownership in {key}")
         if sum(row["ghostBytes"]-row["reverseBytes"]-row.get("snapshotExtraBytes", 0) for row in rows) != 0:
@@ -77,6 +113,14 @@ def summarize(key, repeats, phases):
                 raise ValueError(f"Invalid active halo size in {key}")
             if any(r["referenceBytes"] != 0 for r in rows):
                 raise ValueError(f"Repair sent frozen positions in {key}")
+        if mpi and "overlapHalo" in rows[0]:
+            for row in rows:
+                if not (0 <= row["overlapSteps"] <= row["haloRefreshes"] <= steps
+                        and 0 <= row["earlyPairs"] <= min(row["earlyCandidates"], row["pairs"])
+                        and 0 <= row["haloWait_s"] <= row["mpiGhost_s"]+1e-7
+                        and bool(row["earlyCandidates"]) == bool(row["overlapSteps"])
+                        and (row["overlapHalo"] or not row["overlapSteps"])):
+                    raise ValueError(f"Inconsistent overlap measurements in {key}")
         if mpi and (any(row["calls"] <= 0 for row in rows) or sum(row["pairs"] for row in rows) <= 0):
             raise ValueError(f"Missing MPI counters in {key}")
         if mpi and any(len({row[field] for row in rows}) != 1 for field in ("builds", "repairs")):
@@ -108,6 +152,25 @@ def summarize(key, repeats, phases):
         return median(max(row[field] for row in rows)/average for rows, average in zip(windows, averages))
 
     if mpi:
+        result["mpi_ghost_mean_ms"] = 1000*total("mpiGhost_s")/len(all_rows)/steps
+        if "balanceChecks" in all_rows[0]:
+            if "balanceInputBytes" in all_rows[0]:
+                result["balance_input_bytes_rank_step"] = total("balanceInputBytes")/len(all_rows)/steps
+            result.update(balance_checks=total("balanceChecks")/len(all_rows),
+                          rebalances=total("rebalances")/len(all_rows),
+                          balance_migrants=total("balanceMigrants")/len(windows),
+                          balance_ms_rank=1000*total("balance_s")/len(all_rows),
+                          balance_migration_ms_rank=1000*total("balanceMigration_s")/len(all_rows),
+                          first_imbalance=median(rows[0]["firstImbalance"] for rows in windows),
+                          first_prediction=median(rows[0]["firstPrediction"] for rows in windows),
+                          final_pair_max_mean=imbalance("finalPairs"))
+        if "overlapHalo" in all_rows[0]:
+            result.update(overlap_halo=int(all_rows[0]["overlapHalo"]),
+                          halo_refreshes_per_rank=total("haloRefreshes")/len(all_rows),
+                          overlap_steps_per_rank=total("overlapSteps")/len(all_rows),
+                          early_candidates_step=total("earlyCandidates")/steps/len(windows),
+                          early_pairs_step=total("earlyPairs")/steps/len(windows),
+                          halo_wait_mean_ms=1000*total("haloWait_s")/len(all_rows)/steps)
         if "activeGhosts" in all_rows[0]:
             result.update(active_ghost_owned=total("activeGhosts")/total("owned"),
                           max_halo_peers=max(row["haloPeers"] for row in all_rows),
@@ -149,7 +212,7 @@ def compare(summaries, baseline):
     previous = {}
     with baseline.open(newline="") as source:
         for row in csv.DictReader(source):
-            row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+            defaults(row)
             key = tuple(row[field] for field in CONFIG)
             wall = float(row["ms_step"])
             if key in previous or not math.isfinite(wall) or wall <= 0:
@@ -163,7 +226,8 @@ def compare(summaries, baseline):
         row["baseline_ms_step"] = float(old["ms_step"])
         row["vs_baseline"] = row["baseline_ms_step"]/row["ms_step"]
         if row["platform"] == "MpiCpu":
-            for field in ("mpi_pct", "mpi_mean_ms", "vector_bytes_step", "reference_bytes_step"):
+            for field in ("mpi_pct", "mpi_mean_ms", "mpi_ghost_mean_ms", "halo_wait_mean_ms",
+                          "vector_bytes_step", "reference_bytes_step"):
                 if old.get(field):
                     row["baseline_"+field] = float(old[field])
 
@@ -179,9 +243,20 @@ def main():
     summaries = [summarize(k, v, phases) for k, v in runs.items()]
     if args.baseline:
         compare(summaries, args.baseline)
-    baselines, scalar, pure_mpi, native = {}, {}, {}, {}
+    def workload_key(row):
+        return tuple(row[field] for field in ("tiles", "particles", "drift", "warmup", "steps",
+                                               "layout", "loadBalance", "balanceInterval"))
+
+    def fixed_key(row):
+        return tuple(row[field] for field in CONFIG if field != "loadBalance")
+
+    baselines, scalar, pure_mpi, native, fixed, pair_work = {}, {}, {}, {}, {}, {}
     for row in summaries:
-        workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
+        workload = workload_key(row)
+        if row["loadBalance"] == "Off":
+            fixed[fixed_key(row)] = row["ms_step"]
+        if row["loadBalance"] == "PairWork":
+            pair_work[fixed_key(row)] = row["ms_step"]
         row["total_threads"] = int(row["ranks"])*int(row["threads"])
         if row["ranks"] == row["threads"] == "1":
             baselines[row["kernel"], workload] = row["ms_step"]
@@ -192,7 +267,11 @@ def main():
         if row["platform"] == "CPU":
             native[row["total_threads"], workload] = row["ms_step"]
     for row in summaries:
-        workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
+        workload = workload_key(row)
+        if row["loadBalance"] != "Off" and fixed_key(row) in fixed:
+            row["vs_fixed"] = fixed[fixed_key(row)]/row["ms_step"]
+        if row["loadBalance"] == "CommunicationAware" and fixed_key(row) in pair_work:
+            row["vs_pair_work"] = pair_work[fixed_key(row)]/row["ms_step"]
         baseline = baselines.get((row["kernel"], workload))
         if baseline:
             row["speedup"] = baseline/row["ms_step"]
@@ -209,7 +288,8 @@ def main():
                 row["vs_native_cpu"] = cpu/row["ms_step"]
     args.output.mkdir(parents=True, exist_ok=True)
     summaries.sort(key=lambda r: (int(r["particles"]), float(r["drift"]), int(r["steps"]),
-                                  r["platform"], int(r["ranks"]), int(r["threads"]), r["kernel"]))
+                                  r["layout"], r["platform"], int(r["ranks"]), int(r["threads"]), r["kernel"],
+                                  r["loadBalance"], int(r["balanceInterval"])))
     write(args.output/"summary.csv", summaries)
     if phases:
         write(args.output/"phases.csv", phases)
