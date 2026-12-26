@@ -11,12 +11,18 @@ namespace OpenMM {
 
 struct MpiCpuData;
 class MpiNeighborList;
+class MpiBonded;
 
 struct MpiPairDiagnostics {
     int ghosts = 0, builds = 0;
     size_t candidates = 0;
     // Force index, lower global ID, higher global ID. Only collected on request.
     std::vector<std::array<int, 3>> evaluated;
+    // A topology entry is identified by force index and bond index. Even
+    // bonds with identical endpoints are distinct interactions.
+    std::vector<std::array<int, 2>> evaluatedBonds;
+    int bondGhosts = 0, bondBuilds = 0;
+    size_t bondOwnerBytes = 0, bondOwnerUpdates = 0;
 };
 
 class MpiCpuPlatform final : public DistributedPlatform {
@@ -57,6 +63,7 @@ struct MpiCpuData {
     void gather(std::vector<Vec3>& values, const std::vector<Vec3>& local) const;
     void migrate();
     int owner(double x) const;
+    bool hasForces() const { return neighbors || bonded; }
 
     MPI_Comm comm;
     MPI_Datatype vecType, particleType;
@@ -68,6 +75,8 @@ struct MpiCpuData {
     std::vector<Particle> owned;
     std::vector<Vec3> forces;
     std::unique_ptr<MpiNeighborList> neighbors;
+    std::unique_ptr<MpiBonded> bonded;
+    unsigned int neighborGroups = 0, bondGroups = 0;
     std::string cellScale;
     MpiPairDiagnostics diagnostics;
     bool recordPairs = false;

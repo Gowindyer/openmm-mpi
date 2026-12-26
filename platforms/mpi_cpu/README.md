@@ -2,7 +2,8 @@
 
 `MpiCpu` advances one OpenMM trajectory across the ranks of
 `MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision, fixed
-x slabs, a local periodic neighbor list and a subset of `CustomNonbondedForce`.
+x slabs, harmonic bonds and a local periodic neighbor list for a subset
+of `CustomNonbondedForce`.
 
 ## Build and run
 
@@ -32,10 +33,15 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 3 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 4 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
+
+Use `HarmonicBondForce` on its own or together with `CustomNonbondedForce`.
+Each harmonic force has its own periodic flag and force group. Nonperiodic
+bonds use unwrapped coordinates. Periodic bonds use the minimum image in
+the fixed orthorhombic box. Changing bond parameters requires a new Context.
 
 Use zero or more `CustomNonbondedForce` instances with `CutoffPeriodic` and
 positive cutoffs no larger than half the shortest box edge. The kernel uses
@@ -96,6 +102,31 @@ stored coordinates stay unwrapped. Each migrating record includes the
 global ID, position and velocity. An all-to-all count exchange followed by
 `MPI_Alltoallv` handles empty ranks and jumps across multiple slabs.
 
+## Bonded communication
+
+The owner of the lower global particle ID computes a bond. Each entry
+retains its force index, topology index and original endpoint order.
+This preserves repeated bonds and the Reference convention at a periodic
+half-box tie. A bond can span arbitrary slabs, including endpoints
+outside the cutoff halo. Bonded-only systems need no neighbor list.
+
+When bonds are present, each rank stores a static bond snapshot, an
+index by lower ID and one integer owner per particle. Following migration
+each rank contributes its arrival count to an `MPI_Allgather`. If any
+particle moved, an `MPI_Allgatherv` distributes just the arriving global
+IDs, grouped by new owner. Every rank invalidates its routes, including
+ranks that neither sent nor received a particle. Directory storage is
+O(N) per rank and topology storage is O(number of bonds). These replicated
+costs and collective exchanges limit scaling.
+
+At the next selected bond evaluation, ranks rebuild local tasks and
+request each remote ID once across all harmonic forces. Every subsequent
+bond evaluation refreshes coordinates. When forces are needed, the
+reverse exchange sums contributions for each requested endpoint and
+adds them to the owning rank's force buffer. The two exchange paths are
+independent. A particle needed by both paths can be sent twice. Selecting
+only nonbonded groups skips the bonded path, and vice versa.
+
 ## Halo, neighbor list and forces
 
 1. Set the skin to 20% of the largest cutoff. At a rebuild, send each owned
@@ -112,9 +143,10 @@ global ID, position and velocity. An all-to-all count exchange followed by
    The list is shared across terms. Refresh ghost coordinates on every
    force evaluation. Rebuild collectively after a position assignment,
    migration or displacement of at least half the skin on any rank.
-4. Accumulate forces on both endpoints, reverse the ghost exchange once
-   for all terms, then apply the Verlet velocity and position updates.
-   Migration follows integration. Sum potential energy only on request.
+4. Accumulate forces on both endpoints. Complete both selected reverse
+   exchanges before the Verlet velocity and position updates. Migration
+   follows integration. Reduce the potential energy once across all
+   selected terms only on request.
 
 The local state contains owned records, forces, ghost data, communication
 routes and buffered pairs. The `System`, static parameter tables and
@@ -139,6 +171,8 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | Fixture | Checks |
 | --- | --- |
 | 2 moving particles | A buffered pair enters the cutoff without a rebuild, half-skin invalidation, empty ranks and collective failure on singular forces |
+| 2 bonded particles | A stationary owner follows a partner migrating between remote ranks, including runs with more ranks than particles |
+| 4 particles with harmonic bonds | Bonded-only and mixed 12-step trajectories, periodic and unwrapped bonds, repeated terms, a long bond beyond the halo, group masks, migration and coincident endpoints |
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
@@ -166,16 +200,23 @@ cmake --build build-mpi --target TestMpiCpu --parallel 4
 ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc_[1234]$'
 ```
 
-The exporter checks all three input file hashes. Each rank needs read
-access to the exported XML. Only rank 0 reads the coordinates and saved
-nonbonded results. The test first checks that the full bonded system is
-rejected, then removes the two bonded terms in the test driver. The
-remaining force keeps group 3, the 4 × 4 table and all 896 exclusions.
+The exporter checks all three input file hashes. Rerun it to generate
+`bonded_frames.txt` if you previously exported only nonbonded data.
+Each rank reads the XML. Only rank 0 reads the coordinates and saved
+results. The test first verifies that the full system is rejected for
+its unsupported angle force. It then removes only the angle term in the
+test driver, retaining 512 periodic harmonic bonds in group 1 and the
+nonbonded force in group 3 with its 4 × 4 table and 896 exclusions.
 This projection is for static validation only.
 
 For each of three frames, four rank counts and three cell scales, the
-test checks the full pair multiset, potential energy and each force
-component. Absolute error limits against the saved nonbonded term are
+test checks bonds alone, nonbonded interactions alone and their sum.
+The 108 comparisons check local bond indices and ownership, distinct
+remote endpoints, the nonbonded pair multiset, potential energy and
+each force component. The log records masks 2, 8 and 10 respectively.
+`ownerBytes` counts the per-rank owner array. `ownerUpdates` counts
+cumulative ID updates per rank including the initial redistribution.
+Absolute error limits against the corresponding saved Reference terms are
 1e-6 kJ/mol for energy and 1e-5 kJ/(mol nm) for force. It also checks
 the current Reference build and reports one-thread CPU errors separately.
 Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.

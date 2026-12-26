@@ -1,4 +1,5 @@
 #include "MpiCpuPlatform.h"
+#include "MpiBonded.h"
 #include "MpiCustomNonbonded.h"
 #include "MpiNeighborList.h"
 #include "openmm/KernelFactory.h"
@@ -41,13 +42,13 @@ public:
         for (size_t i = 0; i < local.size(); i++) {
             const auto& p = data.owned[i];
             local[i] = p.velocity;
-            if (shift != 0 && data.neighbors)
+            if (shift != 0 && data.hasForces())
                 local[i] += data.forces[i]*(shift/context.getSystem().getParticleMass(p.id));
         }
         data.gather(v, local);
     }
     void getForces(ContextImpl&, vector<Vec3>& forces) override {
-        if (data.neighbors)
+        if (data.hasForces())
             data.gather(forces, data.forces);
         else
             forces.assign(data.rank == 0 ? data.count : 0, Vec3());
@@ -96,7 +97,7 @@ public:
         int invalid = 0;
         for (size_t i = 0; i < data.owned.size(); i++) {
             auto& p = data.owned[i];
-            if (data.neighbors)
+            if (data.hasForces())
                 p.velocity += data.forces[i]*(dt/context.getSystem().getParticleMass(p.id));
             Vec3 next = p.position + p.velocity*dt;
             // Match the CPU leapfrog convention after the position update.
@@ -120,7 +121,7 @@ public:
             const auto& p = data.owned[i];
             double mass = context.getSystem().getParticleMass(p.id);
             Vec3 v = p.velocity;
-            if (data.neighbors)
+            if (data.hasForces())
                 v += data.forces[i]*(0.5*integrator.getStepSize()/mass);
             energy += 0.5*mass*v.dot(v);
         }
@@ -135,10 +136,9 @@ public:
     void initialize(const System&) override {}
     void beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
         auto& data = dataFor(context);
-        if (!data.neighbors)
+        if (!data.hasForces())
             return;
-        // All selected terms share one halo and one reverse exchange. Check
-        // rank agreement before a force group or a mutable parameter can diverge.
+        // Agree on the request before selecting any communication paths.
         vector<double> settings = {double(groups), double(includeForces), double(includeEnergy)};
         for (const auto& param : context.getParameters())
             settings.push_back(param.second);
@@ -153,16 +153,23 @@ public:
             throw OpenMMException("MpiCpu force requests or global parameters differ across ranks or are nonfinite");
         data.potential = 0;
         data.diagnostics.evaluated.clear();
+        data.diagnostics.evaluatedBonds.clear();
         if (includeForces)
             data.forces.assign(data.owned.size(), Vec3());
-        data.neighbors->prepare(data, includeForces);
+        if (groups & data.neighborGroups)
+            data.neighbors->prepare(data, includeForces);
+        if (groups & data.bondGroups)
+            data.bonded->prepare(data, includeForces);
     }
-    double finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int, bool&) override {
+    double finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups, bool&) override {
         auto& data = dataFor(context);
-        if (!data.neighbors)
+        if (!data.hasForces())
             return 0;
         if (includeForces) {
-            data.neighbors->returnForces(data);
+            if (groups & data.neighborGroups)
+                data.neighbors->returnForces(data);
+            if (groups & data.bondGroups)
+                data.bonded->returnForces(data);
             // An undefined radial direction or a singular potential on a
             // single rank must fail collectively before any integration.
             int invalid = 0;
@@ -209,6 +216,8 @@ public:
             return new ForceKernel(name, platform);
         if (name == CalcCustomNonbondedForceKernel::Name())
             return createMpiCustomNonbondedKernel(platform);
+        if (name == CalcHarmonicBondForceKernel::Name())
+            return createMpiHarmonicBondKernel(platform);
         if (name == ConstraintsKernel::Name())
             return new ConstraintsKernel(name, platform);
         if (name == SitesKernel::Name())

@@ -1,6 +1,8 @@
 #include "MpiCpuPlatform.h"
+#include "MpiBonded.h"
 #include "MpiNeighborList.h"
 #include "openmm/CustomNonbondedForce.h"
+#include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
 #include <algorithm>
@@ -29,10 +31,19 @@ MpiCpuData::MpiCpuData(const System& system, const string& cellScale) :
     MPI_Comm_size(comm, &size);
     system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
     double cutoff = 0;
-    for (int i = 0; i < system.getNumForces(); i++)
-        cutoff = max(cutoff, dynamic_cast<const CustomNonbondedForce&>(system.getForce(i)).getCutoffDistance());
+    for (int i = 0; i < system.getNumForces(); i++) {
+        const Force& force = system.getForce(i);
+        if (const auto* term = dynamic_cast<const CustomNonbondedForce*>(&force)) {
+            cutoff = max(cutoff, term->getCutoffDistance());
+            neighborGroups |= 1u<<force.getForceGroup();
+        }
+        else if (dynamic_cast<const HarmonicBondForce*>(&force))
+            bondGroups |= 1u<<force.getForceGroup();
+    }
     if (cutoff > 0)
         neighbors = make_unique<MpiNeighborList>(cutoff, parseCellScale(cellScale));
+    if (bondGroups)
+        bonded = make_unique<MpiBonded>(system, size);
 
     static_assert(sizeof(Vec3) == 3*sizeof(double) && is_standard_layout<Vec3>::value);
     static_assert(is_standard_layout<Particle>::value);
@@ -169,6 +180,9 @@ void MpiCpuData::migrate() {
     }
     MPI_Alltoallv(send.data(), sendCounts.data(), sendOffsets.data(), particleType,
                   recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
+    // A move between two other ranks can change this rank's bond routes.
+    if (bonded)
+        bonded->updateOwners(*this, recv);
     if (outgoing || incoming) {
         if (neighbors)
             neighbors->invalidate();
