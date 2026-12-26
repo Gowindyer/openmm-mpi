@@ -1,6 +1,6 @@
 # Tiled iSoLF POPC benchmark
 
-Use this benchmark to compare OpenMM CPU thread counts and fixed-slab
+Use this benchmark to compare OpenMM CPU thread counts and distributed
 MpiCpu configurations on the same host. Each MPI rank uses one compute
 thread by default.
 Use the [POPC fixture instructions](../README.md#optional-openmicron-isolf-popc-validation)
@@ -10,7 +10,8 @@ exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
 See the [original measurements](RESULTS.md), [kernel comparison](PR8_RESULTS.md),
 [migration comparison](PR9_RESULTS.md), [hybrid measurements](PR10_RESULTS.md),
-[sparse exchange measurements](PR11_RESULTS.md) and [overlap results](PR12_RESULTS.md).
+[sparse exchange measurements](PR11_RESULTS.md), [overlap results](PR12_RESULTS.md)
+and [dynamic domain results](PR13_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -66,7 +67,8 @@ tiles per side, warmup steps, timed steps, repeats, initial x velocity in
 nm/ps, and CPU thread count. Zero selects MpiCpu, which takes an optional
 kernel (`Scalar` by default or `CpuVector`) followed by optional compute
 threads per rank (default 1) and an optional `OverlapHalo` value
-(`true` or `false`, default `false`). CPU requires a single process and no further
+(`true` or `false`, default `false`). An optional final triple selects the
+[layout and domain policy](#dynamic-domains). CPU requires a single process and no further
 arguments. Set rank placement and
 thread affinity for the machine and record them when reporting results.
 
@@ -200,9 +202,85 @@ do
 done
 ```
 
+## Dynamic domains
+
+Use the three trailing arguments together, for example
+`0 CpuVector 2 false Cluster PairWork 8` after the x velocity.
+They select a layout, `LoadBalance` and `BalanceInterval`. Omitting
+all three preserves `Sheet Off 100`. The following sweep reproduces the
+[dynamic domain comparison](PR13_RESULTS.md). Run each of the three modes once
+per trial and rotate the order. Each launch emits repeat zero. The final
+step copies the trial number to the repeat column before summarizing.
+
+```sh
+out="$build/balance"
+mkdir -p "$out"
+for job in 4-Cluster-4-64 4-Seam-4-64 4-Cluster-2-64 4-Cluster-8-64 4-Even-4-64 8-Cluster-4-32 \
+           4-Mixed-4-64 4-Mixed-2-64 4-Mixed-8-64
+do
+    IFS=- read -r side layout p steps <<EOF
+$job
+EOF
+    for trial in 0 1 2
+    do
+        case "$trial" in
+            0) order="Off Particles PairWork" ;;
+            1) order="Particles PairWork Off" ;;
+            2) order="PairWork Off Particles" ;;
+        esac
+        for mode in $order
+        do
+            file="$out/${job}-${mode}-$trial.csv"
+            mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+                "$side" 3 "$steps" 1 -2 0 CpuVector "$((8/p))" false "$layout" "$mode" 8 \
+                > "$file" || exit 1
+            awk -F, -v OFS=, -v trial="$trial" 'NR > 1 {$10=trial} {print}' "$file" > "$file.trial"
+        done
+    done
+done
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$out/results" "$out"/*.trial
+```
+
+`Sheet` uses the original tiling described below. The other layouts use
+eight copies of that tiling with the membrane normal along x. All have
+the same box (320 × 6.68k × 6.68k nm), particle count (5120k²) and force
+definitions. They are controlled load tests with an imposed drift.
+
+| Layout | Starting positions along x |
+| --- | --- |
+| Even | Eight bilayers with centers near 10, 50, …, 290 nm |
+| Cluster | Eight bilayers near 10, 30, …, 150 nm, leaving half the box empty |
+| Seam | Cluster translated by −10 nm so the first bilayer crosses the periodic boundary |
+| Mixed | Even with the last four bilayers split into dilute groups of intact lipids |
+
+In `Mixed`, translate each five-bead lipid in the second half by
+`10*(lipidIndex % 4)-5` nm along x. Each 40 nm slice still contains the
+same number of lipids. The first half has 19,596 initial interacting pairs
+per tile and the second has 4,795, counted by minimum-image distances
+after exclusions. The benchmark checks the global count, the mean energy
+per tile and every force component. For the dilute half it generates an
+independent Reference result on one tile with a 40 nm normal dimension
+before timing. The remaining tiles use the saved input-frame result.
+
+The rank log records normalized domain boundaries (`cutLeft`, `cutRight`)
+and the number of evaluated pairs at the final energy query (`finalPairs`).
+`final_pair_max_mean` uses this query outside timing. `pair_max_mean`
+covers the full timed window, including any initial imbalance.
+`firstImbalance` and `firstPrediction` use the selected weights for the
+first timed check and are zero without a check. `balanceChecks` counts
+checks, `rebalances` counts accepted changes and `balanceMigrants` counts
+all outgoing particles on those steps, including any ordinary motion.
+`balance_s` measures histogram construction, reduction and decision, excluding
+the in-kernel counting. `balanceMigration_s` measures migration on changed
+steps. Both overlap existing phase totals. Their summary values are mean
+milliseconds per rank per window. Subsequent list rebuilds appear in the
+usual phases. `vs_fixed` divides the matched `Off` median by the dynamic
+median for the same interval, layout, kernel, ranks and thread count.
+
 ## Workload and checks
 
-The input frame has 640 beads in a 6.68 × 6.68 × 20 nm periodic box.
+For the default `Sheet` layout the input frame has 640 beads in a
+6.68 × 6.68 × 20 nm periodic box.
 Each of the k² copies retains its 512 bonds, 384 angles, 896 exclusions,
 particle masses and nonbonded parameters. The generator scales the box
 along x and y, preserving the unwrapped coordinates within each lipid.
@@ -216,7 +294,7 @@ force component with the saved single-tile Reference totals. The absolute
 limits are 1e-6 kJ/mol and 1e-5 kJ/(mol nm) for Scalar. CpuVector
 uses 0.005 kJ/mol and 0.005 kJ/(mol nm). CPU uses 0.01
 kJ/mol and 0.1 kJ/(mol nm) to allow for its single-precision pair path
-on a larger box. MpiCpu also requires exactly 19,596 × k² initial
+on a larger box. On `Sheet`, MpiCpu also requires exactly 19,596 × k² initial
 nonbonded interactions after exclusions. The rank logs contain the
 observed maxima and the final potential energy per tile.
 

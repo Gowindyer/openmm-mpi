@@ -70,6 +70,9 @@ void testPreflight(Platform& platform) {
     reject("properties", [](auto&, auto&, auto& p) { p["Invalid"] = "1"; });
     reject("NonbondedKernel", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "Unknown"; });
     reject("OverlapHalo", [](auto&, auto&, auto& p) { p["OverlapHalo"] = "sometimes"; });
+    reject("LoadBalance", [](auto&, auto&, auto& p) { p["LoadBalance"] = "auto"; });
+    for (const string value : {"", "-1", "0", "3.5", "2x", "99999999999999999999"})
+        reject("BalanceInterval", [&](auto&, auto&, auto& p) { p["BalanceInterval"] = value; });
     for (const string value : {"", "-1", "0", "3.5", "2x", "99999999999999999999"})
         reject("Threads", [&](auto&, auto&, auto& p) { p["Threads"] = value; });
     reject("positive", [](System& s, auto&, auto&) { s.setParticleMass(0, 0); });
@@ -81,6 +84,8 @@ void testPreflight(Platform& platform) {
         reject("settings differ", [](System& s, auto&, auto&) { s.setParticleMass(3, 7); });
         reject("settings differ", [](auto&, auto& v, auto&) { v.setStepSize(0.002); });
         reject("settings differ", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "CpuVector"; });
+        reject("settings differ", [](auto&, auto&, auto& p) { p["LoadBalance"] = "PairWork"; });
+        reject("settings differ", [](auto&, auto&, auto& p) { p["BalanceInterval"] = "1"; });
         reject("settings differ", [&](auto&, auto&, auto& p) {
             p["OverlapHalo"] = platform.getPropertyDefaultValue("OverlapHalo") == "true" ? "false" : "true";
         });
@@ -223,6 +228,8 @@ int main(int argc, char** argv) {
         auto& platform = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
         require(platform.getPropertyDefaultValue("Threads") == "1", "Unexpected default MPI thread count");
         require(platform.getPropertyDefaultValue("OverlapHalo") == "false", "Overlap must default to disabled");
+        require(platform.getPropertyDefaultValue("LoadBalance") == "Off" &&
+                platform.getPropertyDefaultValue("BalanceInterval") == "100", "Unexpected load balance defaults");
         int next = 3;
         if (argc > next && string(argv[next]) == "--overlap") {
             platform.setPropertyDefaultValue("OverlapHalo", "true");

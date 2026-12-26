@@ -2,7 +2,7 @@ if(NOT OPENMM_BUILD_SHARED_LIB)
     message(FATAL_ERROR "The experimental MPI CPU platform requires the OpenMM shared library")
 endif()
 
-add_library(OpenMMMpiCpu SHARED src/MpiCpuPlatform.cpp src/MpiCpuData.cpp src/MpiCpuKernels.cpp
+add_library(OpenMMMpiCpu SHARED src/MpiCpuPlatform.cpp src/MpiCpuData.cpp src/MpiCpuKernels.cpp src/MpiLoadBalance.cpp
             src/MpiNeighborList.cpp src/MpiHalo.cpp src/MpiCustomNonbonded.cpp src/MpiBonded.cpp)
 # Lepton's compiled expression layout depends on the core's JIT configuration.
 set_target_properties(OpenMMMpiCpu PROPERTIES COMPILE_FLAGS "${EXTRA_COMPILE_FLAGS}")
@@ -33,6 +33,8 @@ if(BUILD_TESTING AND OPENMM_BUILD_CPU_LIB)
         add_mpi_popc_smoke(BenchmarkMpiPopc_smoke)
         add_mpi_popc_smoke(BenchmarkMpiPopc_vector_smoke CpuVector 1 true)
         add_mpi_popc_smoke(BenchmarkMpiPopc_blocking_smoke CpuVector 1 false)
+        add_mpi_popc_smoke(BenchmarkMpiPopc_balance_smoke CpuVector 1 false Cluster PairWork 3)
+        add_mpi_popc_smoke(BenchmarkMpiPopc_mixed_smoke Scalar 1 true Mixed PairWork 3)
         if(mpi_cpu_host_threads GREATER 1)
             add_mpi_popc_smoke(BenchmarkMpiPopc_hybrid_smoke CpuVector 2 true)
             set_tests_properties(BenchmarkMpiPopc_hybrid_smoke PROPERTIES PROCESSORS 4)

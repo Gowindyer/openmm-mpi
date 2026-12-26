@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <memory>
 #include <typeinfo>
 
 using namespace OpenMM;
@@ -28,6 +29,10 @@ MpiCpuPlatform::MpiCpuPlatform() {
     setPropertyDefaultValue("Threads", "1");
     platformProperties.push_back("OverlapHalo");
     setPropertyDefaultValue("OverlapHalo", "false");
+    platformProperties.push_back("LoadBalance");
+    setPropertyDefaultValue("LoadBalance", "Off");
+    platformProperties.push_back("BalanceInterval");
+    setPropertyDefaultValue("BalanceInterval", "100");
     KernelFactory* factory = createMpiCpuKernelFactory();
     registerKernelFactory(CalcForcesAndEnergyKernel::Name(), factory);
     registerKernelFactory(UpdateStateDataKernel::Name(), factory);
@@ -49,7 +54,7 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 10;
+constexpr int compatibilityVersion = 11;
 
 int parseThreads(const string& value) {
     int n = 0;
@@ -62,7 +67,8 @@ int parseThreads(const string& value) {
 const char* issueMessages[] = {"", "empty System", "constraints are unsupported",
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
     "invalid platform properties (CellScale must be 0.5, 1 or 2, NonbondedKernel must be Scalar or CpuVector, "
-    "OverlapHalo must be true or false and Threads must be a positive integer up to the host logical processor count)",
+    "OverlapHalo must be true or false, Threads must be a positive integer up to the host logical processor count, "
+    "LoadBalance must be Off, Particles or PairWork and BalanceInterval must be a positive integer)",
     "expected VerletIntegrator", "expected a finite positive step size",
     "integrator already bound to a different Context"};
 
@@ -112,9 +118,13 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     string kernel = properties.count("NonbondedKernel") ? properties.at("NonbondedKernel") : getPropertyDefaultValue("NonbondedKernel");
     int threads = parseThreads(properties.count("Threads") ? properties.at("Threads") : getPropertyDefaultValue("Threads"));
     string overlap = properties.count("OverlapHalo") ? properties.at("OverlapHalo") : getPropertyDefaultValue("OverlapHalo");
+    string balance = properties.count("LoadBalance") ? properties.at("LoadBalance") : getPropertyDefaultValue("LoadBalance");
+    int interval = MpiLoadBalance::parseInterval(properties.count("BalanceInterval") ?
+                   properties.at("BalanceInterval") : getPropertyDefaultValue("BalanceInterval"));
     size_t known = properties.count("CellScale")+properties.count("NonbondedKernel")+properties.count("Threads")+
-                   properties.count("OverlapHalo");
+                   properties.count("OverlapHalo")+properties.count("LoadBalance")+properties.count("BalanceInterval");
     bool invalid = threads == 0 || properties.size() != known || (overlap != "true" && overlap != "false") ||
+                   interval == 0 || (balance != "Off" && balance != "Particles" && balance != "PairWork") ||
                    MpiCpuData::parseCellScale(scale) == 0 || (kernel != "Scalar" && kernel != "CpuVector");
     int local[] = {checkLocal(system, integrator, box, invalid, integratorInUse),
                    compatibilityVersion, -compatibilityVersion, system.getNumParticles(), -system.getNumParticles()};
@@ -153,7 +163,8 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     // the same broadcasts everywhere before reporting any discrepancy.
     double settings[] = {box[0][0], box[1][1], box[2][2], integrator.getStepSize(),
                          integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups()),
-                         MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector"), double(threads), double(overlap == "true")};
+                         MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector"), double(threads), double(overlap == "true"),
+                         double(balance == "Particles"), double(balance == "PairWork"), double(interval)};
     double reference[1024];
     copy(begin(settings), end(settings), reference);
     MPI_Bcast(reference, (int) std::size(settings), MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -176,14 +187,21 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
 void MpiCpuPlatform::contextCreated(ContextImpl& context, const map<string, string>& properties) const {
     string kernel = properties.count("NonbondedKernel") ? properties.at("NonbondedKernel") : getPropertyDefaultValue("NonbondedKernel");
     int threads = parseThreads(properties.count("Threads") ? properties.at("Threads") : getPropertyDefaultValue("Threads"));
-    auto* data = new MpiCpuData(context.getSystem(), properties.count("CellScale") ?
+    auto data = make_unique<MpiCpuData>(context.getSystem(), properties.count("CellScale") ?
                                 properties.at("CellScale") : getPropertyDefaultValue("CellScale"), threads);
     data->useCpuVector = kernel == "CpuVector";
+    data->balance.initialize(*data, properties.count("LoadBalance") ? properties.at("LoadBalance") : getPropertyDefaultValue("LoadBalance"),
+                             MpiLoadBalance::parseInterval(properties.count("BalanceInterval") ?
+                             properties.at("BalanceInterval") : getPropertyDefaultValue("BalanceInterval")));
     data->overlapHalo = (properties.count("OverlapHalo") ? properties.at("OverlapHalo") : getPropertyDefaultValue("OverlapHalo")) == "true";
-    context.setPlatformData(data);
+    context.setPlatformData(data.release());
 }
 
 const string& MpiCpuPlatform::getPropertyValue(const Context& context, const string& property) const {
+    if (property == "LoadBalance")
+        return getData(context).balance.mode;
+    if (property == "BalanceInterval")
+        return getData(context).balance.intervalText;
     if (property == "CellScale")
         return getData(context).cellScale;
     if (property == "Threads")

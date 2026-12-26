@@ -20,15 +20,41 @@ using namespace std;
 namespace {
 constexpr int beads = 640;
 constexpr int pairsPerTile = 19596;
+constexpr int dilutePairsPerTile = 4795;
 
 void require(bool ok, const string& message) {
     if (!ok)
         throw runtime_error(message);
 }
 
+Vec3 rotateSheet(const Vec3& v) {
+    return Vec3(v[2], v[0], v[1]);
+}
+
+// Each lipid is a consecutive group of five beads. Split the 128 lipids
+// into four separated groups without stretching any bond or angle.
+double diluteShift(int bead) {
+    return 10.0*((bead/5)%4)-5.0;
+}
+
+void diluteReference(const System& system, vector<Vec3> pos, double& energy, vector<Vec3>& forces) {
+    VerletIntegrator integrator(0.001);
+    Context reference(system, integrator, Platform::getPlatformByName("Reference"));
+    Vec3 a, b, c;
+    system.getDefaultPeriodicBoxVectors(a, b, c);
+    reference.setPeriodicBoxVectors(a, b, c*2);
+    for (int i = 0; i < beads; i++)
+        pos[i][2] += diluteShift(i);
+    reference.setPositions(pos);
+    auto state = reference.getState(State::Forces | State::Energy);
+    energy = 0.5*(energy+state.getPotentialEnergy());
+    for (auto& f : state.getForces())
+        forces.push_back(f);
+}
+
 // Append copies to the original System to preserve the expression, globals,
 // table, force groups, exclusions and periodicity of the pinned fixture.
-void tile(System& system, int side, vector<Vec3>& positions) {
+void tile(System& system, int side, vector<Vec3>& positions, const string& layout, int layers) {
     require(system.getNumParticles() == beads && system.getNumForces() == 3, "Unexpected POPC System");
     auto& bonds = dynamic_cast<HarmonicBondForce&>(system.getForce(0));
     auto& angles = dynamic_cast<HarmonicAngleForce&>(system.getForce(1));
@@ -39,9 +65,9 @@ void tile(System& system, int side, vector<Vec3>& positions) {
     system.getDefaultPeriodicBoxVectors(a, b, c);
     system.setDefaultPeriodicBoxVectors(a*side, b*side, c);
     vector<double> values;
-    for (int copy = 1; copy < side*side; copy++) {
+    for (int copy = 1; copy < layers*side*side; copy++) {
         int offset = beads*copy;
-        Vec3 shift = a*(copy%side)+b*(copy/side);
+        Vec3 shift = a*(copy%side)+b*((copy/side)%side);
         for (int i = 0; i < beads; i++) {
             system.addParticle(system.getParticleMass(i));
             pairs.getParticleParameters(i, values);
@@ -67,11 +93,27 @@ void tile(System& system, int side, vector<Vec3>& positions) {
             pairs.addExclusion(x+offset, y+offset);
         }
     }
+    if (layers > 1) {
+        // Rotate complete independent bilayers so their normals lie along
+        // the partition axis. Keep the same box and topology in both cases.
+        system.setDefaultPeriodicBoxVectors(Vec3(2*layers*c[2], 0, 0), Vec3(0, a[0]*side, 0), Vec3(0, 0, b[1]*side));
+        for (size_t i = 0; i < positions.size(); i++) {
+            int layer = i/(beads*side*side);
+            // Seam splits the first bilayer at the periodic boundary.
+            double offset = c[2]*layer*(layout == "Even" || layout == "Mixed" ? 2 : 1);
+            if (layout == "Seam")
+                offset -= 0.5*c[2];
+            if (layout == "Mixed" && layer >= layers/2)
+                offset += diluteShift(i%beads);
+            positions[i] = rotateSheet(positions[i])+Vec3(offset, 0, 0);
+        }
+    }
 }
 
 void run(int argc, char** argv, int rank, int ranks) {
-    require(argc >= 10 && argc <= 13, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
-            "x drift, CPU threads (0 for MPI), optional MPI kernel, threads per rank and OverlapHalo (true or false)");
+    require((argc >= 10 && argc <= 13) || argc == 16,
+            "Expected plugin paths, fixture, tiles, warmup, steps, repeats, drift, CPU threads, optional kernel, threads, "
+            "OverlapHalo and optional layout, LoadBalance, BalanceInterval");
     Platform::loadPluginLibrary(argv[1]);
     Platform::loadPluginLibrary(argv[2]);
     string directory = argv[3];
@@ -79,9 +121,16 @@ void run(int argc, char** argv, int rank, int ranks) {
     double drift = stod(argv[8]);
     int threads = stoi(argv[9]);
     string kernel = threads ? "CPU" : (argc >= 11 ? argv[10] : "Scalar");
+    string layout = argc == 16 ? argv[13] : "Sheet";
+    string balance = argc == 16 ? argv[14] : "Off";
+    string interval = argc == 16 ? argv[15] : "100";
+    require(layout == "Sheet" || layout == "Even" || layout == "Cluster" || layout == "Seam" || layout == "Mixed",
+            "Unknown sheet layout");
+    int layers = layout == "Sheet" ? 1 : 8;
     require(!threads || argc == 10, "Only MPI runs accept kernel and worker options");
     require(side > 0 && side <= 128 && warmup > 0 && steps > 0 && repeats > 0 && isfinite(drift), "Invalid workload");
     require(threads >= 0 && (threads == 0 || ranks == 1), "Run CPU with a single rank");
+    int copies = layers*side*side;
     ifstream xml(directory+"/system.xml");
     require(bool(xml), "Cannot read system.xml");
     unique_ptr<System> system(XmlSerializer::deserialize<System>(xml));
@@ -94,7 +143,7 @@ void run(int argc, char** argv, int rank, int ranks) {
         string label;
         input >> label;
         require(label == "input", "Unexpected POPC input frame");
-        positions.reserve(side*side*beads);
+        positions.reserve(copies*beads);
         positions.resize(beads);
         refForces.resize(beads);
         for (auto& p : positions)
@@ -107,7 +156,12 @@ void run(int argc, char** argv, int rank, int ranks) {
                 input >> f[0] >> f[1] >> f[2];
         }
     }
-    tile(*system, side, positions);
+    if (layout == "Mixed" && rank == 0)
+        diluteReference(*system, positions, refEnergy, refForces);
+    tile(*system, side, positions, layout, layers);
+    if (layers > 1)
+        for (auto& f : refForces)
+            f = rotateSheet(f);
     vector<Vec3> velocities(positions.size(), Vec3(drift, 0, 0));
     auto& mpi = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
     auto& platform = Platform::getPlatformByName(threads ? "CPU" : "MpiCpu");
@@ -117,7 +171,9 @@ void run(int argc, char** argv, int rank, int ranks) {
     else {
         properties["NonbondedKernel"] = kernel;
         properties["Threads"] = argc >= 12 ? argv[11] : "1";
-        if (argc == 13)
+        properties["LoadBalance"] = balance;
+        properties["BalanceInterval"] = interval;
+        if (argc >= 13)
             properties["OverlapHalo"] = argv[12];
     }
     VerletIntegrator verlet(0.001);
@@ -133,14 +189,18 @@ void run(int argc, char** argv, int rank, int ranks) {
         if (!threads) {
             unsigned long long count = mpi.stopProfiling(context).pairs;
             MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-            require(count == (unsigned long long) pairsPerTile*side*side, "Incorrect pair coverage across tiles");
+            unsigned long long expected = (unsigned long long) pairsPerTile*copies;
+            if (layout == "Mixed")
+                expected -= (unsigned long long) (pairsPerTile-dilutePairsPerTile)*(copies/2);
+            require(count == expected, "Incorrect pair coverage across tiles");
         }
         if (rank == 0) {
-            energyError = abs(initial.getPotentialEnergy()/(side*side)-refEnergy);
+            energyError = abs(initial.getPotentialEnergy()/copies-refEnergy);
             require(initial.getForces().size() == positions.size(), "Incomplete initial forces");
             for (size_t i = 0; i < positions.size(); i++)
                 for (int j = 0; j < 3; j++) {
-                    double delta = abs(initial.getForces()[i][j]-refForces[i%beads][j]);
+                    size_t offset = (layout == "Mixed" && i >= positions.size()/2 ? beads : 0);
+                    double delta = abs(initial.getForces()[i][j]-refForces[offset+i%beads][j]);
                     require(isfinite(delta), "Nonfinite tiled force");
                     forceError = max(forceError, delta);
                 }
@@ -158,7 +218,8 @@ void run(int argc, char** argv, int rank, int ranks) {
              << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes,"
              << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes,activeGhosts,haloPeers,haloIdBytes,haloMaskBytes,"
              << "snapshotExtraBytes,haloMessages,migrationWindows,overlapHalo,haloRefreshes,overlapSteps,"
-             << "earlyCandidates,earlyPairs,haloWait_s" << endl;
+             << "earlyCandidates,earlyPairs,haloWait_s,layout,loadBalance,balanceInterval,balanceChecks,rebalances,"
+             << "balanceMigrants,balance_s,balanceMigration_s,firstImbalance,firstPrediction,finalPairs,cutLeft,cutRight" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
@@ -214,17 +275,30 @@ void run(int argc, char** argv, int rank, int ranks) {
         }
         else
             row.insert(row.end(), 19, 0);
+        double endEnergy = context.getState(State::Energy).getPotentialEnergy()/copies;
+        require(isfinite(endEnergy), "Nonfinite final energy");
+        if (!threads) {
+            const auto& d = mpi.getPairDiagnostics(context);
+            double left = d.cuts.empty() ? double(rank)/ranks : double(d.cuts[rank])/d.cuts.back();
+            double right = d.cuts.empty() ? double(rank+1)/ranks : double(d.cuts[rank+1])/d.cuts.back();
+            row.insert(row.end(), {double(p.balanceChecks), double(p.rebalances), double(p.balanceMigrants),
+                       p.balanceSeconds, p.balanceMigrationSeconds, p.firstImbalance, p.firstPrediction,
+                       accumulate(d.workerPairs.begin(), d.workerPairs.end(), 0.0), left, right});
+        }
+        else
+            row.insert(row.end(), 10, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-        double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);
-        require(isfinite(endEnergy), "Nonfinite final energy");
         if (rank == 0)
             for (int r = 0; r < ranks; r++) {
                 cout << setprecision(15) << platform.getName() << "," << kernel << "," << side << "," << system->getNumParticles()
                      << "," << ranks << "," << workers << "," << drift << "," << warmup << "," << steps
                      << "," << repeat << "," << r << "," << energyError << "," << forceError << "," << endEnergy;
-                for (size_t i = 0; i < row.size(); i++)
+                for (size_t i = 0; i < row.size(); i++) {
+                    if (i == row.size()-10)
+                        cout << "," << layout << "," << balance << "," << interval;
                     cout << "," << rows[r*row.size()+i];
+                }
                 cout << endl;
             }
     }

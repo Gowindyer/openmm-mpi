@@ -23,6 +23,9 @@ struct MpiProfile {
     // Subsets of existing counters and timers, never added to phase totals.
     std::uint64_t haloRefreshes = 0, overlapSteps = 0, earlyCandidates = 0, earlyPairs = 0;
     double haloWait = 0;
+    double balanceSeconds = 0, balanceMigrationSeconds = 0;
+    std::uint64_t balanceChecks = 0, rebalances = 0, balanceMigrants = 0;
+    double firstImbalance = 0, firstPrediction = 0;
     std::vector<std::uint64_t> workerPairs;
     std::uint64_t peakWorkerForceBytes = 0;
     bool enabled = false;

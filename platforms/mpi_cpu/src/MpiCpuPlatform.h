@@ -3,6 +3,7 @@
 
 #include "openmm/internal/DistributedPlatform.h"
 #include "MpiProfile.h"
+#include "MpiLoadBalance.h"
 #include "openmm/Vec3.h"
 #include <array>
 #include <memory>
@@ -18,6 +19,9 @@ class ThreadPool;
 struct MpiPairDiagnostics {
     int ghosts = 0, builds = 0, repairs = 0;
     int activeGhosts = 0, haloPeers = 0;
+    int balanceChecks = 0, rebalances = 0;
+    double imbalanceBefore = 1, imbalanceAfter = 1;
+    std::vector<int> cuts;
     size_t searchedRows = 0;
     size_t candidates = 0;
     // Counts for the last force request, summed over selected pair terms.
@@ -91,6 +95,7 @@ struct MpiCpuData {
     std::vector<std::vector<Vec3>> workerForces;
     bool clearWorkerForces = false, workerFailed = false;
     MpiPairDiagnostics diagnostics;
+    MpiLoadBalance balance;
     MpiProfile profile;
     bool recordPairs = false, useCpuVector = false;
     bool overlapHalo = false;

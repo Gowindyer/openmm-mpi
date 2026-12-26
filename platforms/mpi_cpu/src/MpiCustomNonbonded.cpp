@@ -109,6 +109,7 @@ struct Worker {
     vector<array<int, 3>> trace;
     double potential;
     size_t evaluated, earlyPairs;
+    unsigned long long* hits = nullptr;
     bool failed;
 };
 
@@ -176,7 +177,9 @@ public:
         auto& list = *data.neighbors;
         if (generation != list.getGeneration())
             updateExclusions(data);
-        for (auto& worker : workers) {
+        for (size_t i = 0; i < workers.size(); i++) {
+            auto& worker = workers[i];
+            worker.hits = data.balance.sampling ? data.balance.work[i].data() : nullptr;
             if (data.recordPairs)
                 worker.trace.clear();
             else if (!worker.trace.empty())
@@ -314,6 +317,8 @@ private:
             int a = data.owned[pair.first].id;
             int b = list.secondId(pair.second);
             evaluated++;
+            if (worker.hits)
+                worker.hits[pair.first]++;
             if (data.recordPairs)
                 worker.trace.push_back({index, a, b});
             double r = sqrt(r2);
@@ -395,6 +400,8 @@ private:
             if (r2 >= cutoff*cutoff)
                 continue;
             int a = data.owned[p.first].id, b = list.secondId(p.second);
+            if (worker.hits)
+                worker.hits[p.first]++;
             if (data.recordPairs)
                 worker.trace.push_back({index, a, b});
             slots[used] = p;

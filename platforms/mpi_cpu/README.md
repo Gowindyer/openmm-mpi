@@ -1,8 +1,8 @@
 # Experimental MPI CPU platform
 
 `MpiCpu` advances one OpenMM trajectory across the ranks of
-`MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision by default, fixed
-x slabs, harmonic bonds and angles, and a local periodic neighbor list for a subset
+`MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision by default,
+fixed or adaptive x slabs, harmonic bonds and angles, and a local periodic neighbor list for a subset
 of `CustomNonbondedForce`.
 
 ## Build and run
@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 10 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 11 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -197,7 +197,7 @@ depends on the MPI implementation, local work and rank imbalance.
 ## Ownership and memory
 
 Before the first position assignment, each rank holds a block of global
-IDs. Position assignment and every Verlet step route particles to equal
+IDs. Position assignment and every Verlet step route particles to contiguous
 slabs along x, with periodic wrapping used to select the owner. The
 stored coordinates stay unwrapped. Each migrating record includes the
 global ID, position and velocity. One reduction selects the migration path.
@@ -206,6 +206,51 @@ For adjacent moves only the two periodic neighbors exchange counts, with
 one unique peer at two ranks. For longer jumps, including position
 assignment, an all-to-all count exchange discovers arbitrary sources.
 Both paths send particle records directly to the final owners.
+
+## Dynamic MPI domains
+
+All ranks must select the same Context properties. For example, use
+`{{"Threads", "2"}, {"LoadBalance", "PairWork"}, {"BalanceInterval", "100"}}`
+to run two nonbonded workers per rank and sample every 100 Verlet steps.
+
+| LoadBalance | Weight assigned to each particle |
+| --- | --- |
+| `Off` (default) | Equal-width domains throughout, no balance collectives |
+| `Particles` | One per particle |
+| `PairWork` | One per particle plus one per evaluated pair, bond or angle anchored there |
+
+[CGDYN, Fig. 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC11032353/#Fig1)
+motivates recursive particle-count partitioning. Here the partition is limited
+to one axis. `PairWork` extends the count model for OpenMM. Each selected
+nonbonded term contributes separately after exclusions and the exact cutoff.
+Pairs and bonds charge the lower particle ID, angles charge the center.
+This measures work actually executed on a sampled step. Expression complexity,
+MPI stalls and processor speed are outside this model.
+
+`BalanceInterval` is a positive integer (default 100). Each `setPositions()`
+restores equal widths and restarts the interval. Queries and edits to the
+step counter leave the cadence unchanged. Single-rank runs skip balancing.
+On sampling steps, each worker accumulates private counts for owned particles.
+After reverse force exchange and integration, the controlling thread bins
+these weights at the new wrapped coordinates. Ranks sum a histogram of
+128 bins per rank along x. No global coordinate gather is needed.
+
+Rank zero recursively splits that histogram in proportion to the number
+of ranks on each side, retaining at least one bin per rank. It places cuts
+near the middle of empty gaps. It broadcasts new cuts only if peak weight
+exceeds 1.2 times the mean and the predicted peak drops by at least 10%.
+Otherwise it broadcasts a no-change decision. Accepted cuts invalidate
+the neighbor list on every rank. A single migration transfers all movers
+to their final owners and updates bonded ownership. The next nonbonded
+evaluation rebuilds the halo stencil, routes, pairs and exclusion caches.
+Slabs thinner than the halo can have several peers on either side.
+
+Each check uses a histogram reduction and a decision broadcast. Additional
+storage scales as the rank count plus, for `PairWork`, one 64-bit counter
+per owned particle per worker. Very frequent changes can cost more than
+the saved computation. A single bin cannot be split. Compare against
+`Off` and `Particles` on your workload using the
+[dynamic domain benchmark](benchmarks/PR13_RESULTS.md).
 
 ## Bonded communication
 
@@ -314,8 +359,8 @@ input, output and temperature initialization. Payloads use posted receives
 and sends with explicit peer ranks and distinct tags on the Context's
 private communicator. The controlling thread waits for each phase to finish
 before consuming buffers. Collective checks still occur on every step.
-Small boxes can require every remote particle as a ghost. The prototype
-uses fixed MPI slabs. Dynamic work distribution is local to a rank.
+Small boxes can require every remote particle as a ghost. Local scheduling
+among workers is independent of the MPI domain policy.
 
 ## Verification
 
@@ -345,6 +390,8 @@ traces must agree with both worker counts and exhaustive enumeration.
 | 62 particles at a seam | Blocking and overlapped Contexts, empty ranks, masked groups, dynamic parameters, migration, pair coverage and payload counts |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
+| Equal counts with one dense region | Check sampled weight against actual pair ownership after moving cuts, including an exclusion |
+| Translating cluster with bonds and angles | Compare forces and trajectories with Reference through repeated cuts, repair, empty ranks and periodic migration |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
 
 The Lennard-Jones trajectory uses a tolerance of `1e-10` for Scalar against
@@ -419,5 +466,6 @@ payload counts and tests of interactions across tile boundaries.
 See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md),
 the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md),
 the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md),
-the [sparse exchange comparison](benchmarks/PR11_RESULTS.md)
-and the [overlap comparison](benchmarks/PR12_RESULTS.md).
+the [sparse exchange comparison](benchmarks/PR11_RESULTS.md),
+the [overlap comparison](benchmarks/PR12_RESULTS.md)
+and the [dynamic domain comparison](benchmarks/PR13_RESULTS.md).
