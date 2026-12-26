@@ -5,12 +5,12 @@ MpiCpu configurations on the same host. Each MPI rank uses one compute
 thread by default.
 Use the [POPC fixture instructions](../README.md#optional-openmicron-isolf-popc-validation)
 to prepare the pinned openMICRON input and configure the build with testing,
-CPU and MPI enabled. Use a Release build. The three optional smoke tests
+CPU and MPI enabled. Use a Release build. The optional smoke tests
 exercise Scalar and CpuVector on two ranks with a 2 × 2 tiling. They
 check correctness and counters without imposing a speed threshold.
 See the [original measurements](RESULTS.md), [kernel comparison](PR8_RESULTS.md),
-[migration comparison](PR9_RESULTS.md), [hybrid measurements](PR10_RESULTS.md)
-and [sparse exchange measurements](PR11_RESULTS.md).
+[migration comparison](PR9_RESULTS.md), [hybrid measurements](PR10_RESULTS.md),
+[sparse exchange measurements](PR11_RESULTS.md) and [overlap results](PR12_RESULTS.md).
 
 ## Reproduce the sweep
 
@@ -65,7 +65,8 @@ The positional arguments after the plugin paths and fixture directory are
 tiles per side, warmup steps, timed steps, repeats, initial x velocity in
 nm/ps, and CPU thread count. Zero selects MpiCpu, which takes an optional
 kernel (`Scalar` by default or `CpuVector`) followed by optional compute
-threads per rank (default 1). CPU requires a single process and no further
+threads per rank (default 1) and an optional `OverlapHalo` value
+(`true` or `false`, default `false`). CPU requires a single process and no further
 arguments. Set rank placement and
 thread affinity for the machine and record them when reporting results.
 
@@ -95,7 +96,9 @@ Use the build and plugin paths above. These runs cover all four layouts,
 both kernels and native CPU, including uniform drift for every size.
 The longer vector cases repeat the 64,000-bead comparison and the small
 drift case in reverse layout order. Keep these logs separate from earlier
-sweeps.
+sweeps. For the PR12 overlap sweep, append `true` immediately after
+`"$((8/p))"` in both MPI commands below. Omit the extra argument for
+the PR11 executable and keep native CPU invocations unchanged.
 
 ```sh
 out="$build/hybrid"
@@ -142,6 +145,59 @@ logs to the newer summarizer to include mean time in MPI on both sides.
 python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/before" "$pr10"/*.csv
 python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/after" \
     --baseline "$build/before/summary.csv" "$pr11"/*.csv
+```
+
+## Comparing the two exchange schedules
+
+Use the same executable for both settings to measure just the scheduling
+change. Select separate output directories so old CSV files cannot be
+mixed with new trials. This example measures 64,000 beads with drift.
+
+```sh
+for mode in false true
+do
+    mkdir -p "$build/halo-$mode"
+    for p in 2 8
+    do
+        mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+            10 8 128 4 -2 0 CpuVector "$((8/p))" "$mode" \
+            > "$build/halo-$mode/$p.csv" || exit 1
+    done
+done
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/sync" "$build/halo-false"/*.csv
+python3 platforms/mpi_cpu/benchmarks/summarize.py --output "$build/overlap" \
+    --baseline "$build/sync/summary.csv" "$build/halo-true"/*.csv
+```
+
+The [reported paired measurements](PR12_RESULTS.md) use one repeat per
+launch to alternate settings. This produces one CSV per job with repeat
+index zero. The trial number in each filename distinguishes the four
+jobs for each setting. Keep these files separate from the complete sweep.
+
+```sh
+mkdir -p "$build/paired"
+for trial in 1 2 3 4
+do
+    case "$trial" in
+        1|4) order="false true" ;;
+        2|3) order="true false" ;;
+    esac
+    case "$trial" in
+        1|3) cases="2,0 8,-2 2,-2 8,0" ;;
+        2|4) cases="8,0 2,-2 8,-2 2,0" ;;
+    esac
+    for job in $cases
+    do
+        p=${job%,*}
+        drift=${job#*,}
+        for mode in $order
+        do
+            mpiexec -n "$p" "$build/BenchmarkMpiPopc" "$cpu" "$mpi" "$fixture" \
+                10 8 128 1 "$drift" 0 CpuVector "$((8/p))" "$mode" \
+                > "$build/paired/pair_${trial}_${p}_${drift}_${mode}.csv" || exit 1
+        done
+    done
+done
 ```
 
 ## Workload and checks
@@ -227,6 +283,18 @@ and include multiple migration and rebuild events.
   or establish inter-node bandwidth. `mpi_mean_ms` is the mean over all
   ranks, steps and repetitions. `calls_per_step` counts each send, receive
   and wait separately. A sparse exchange can use more calls than a collective.
+- `mpi_ghost_mean_ms` covers all forward coordinate MPI calls per rank per
+  step, including bonded transfers. `halo_wait_mean_ms` counts only the wait
+  for refreshed nonbonded coordinates. It is already included in MPI time.
+  Worker computation can occur during this wait. Exclusive phase timers
+  follow the controlling thread, so concurrent worker time is never added
+  a second time.
+- `halo_refreshes_per_rank` and `overlap_steps_per_rank` count refreshes
+  and scheduled overlap windows per measured interval, averaged over
+  ranks and repetitions. `early_candidates_step` and `early_pairs_step`
+  count candidates assigned to the independent range and interactions
+  actually evaluated there after exclusions and cutoff, summed across
+  ranks per step. They measure available work, not time hidden by MPI.
 - `vector_bytes_step` sums the sent position and force vectors over all
   ranks per step, including both bonded and cutoff paths. It excludes
   repair coordinates, IDs, migration records, control messages and protocol

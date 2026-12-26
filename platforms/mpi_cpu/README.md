@@ -15,7 +15,7 @@ cmake -S . -B build-mpi -DBUILD_TESTING=ON \
   -DOPENMM_BUILD_MPI_CPU_LIB=ON -DOPENMM_BUILD_CPU_LIB=ON \
   -DOPENMM_BUILD_C_AND_FORTRAN_WRAPPERS=OFF -DOPENMM_BUILD_PYTHON_WRAPPERS=OFF
 cmake --build build-mpi --target TestMpiCpu --parallel 4
-ctest --test-dir build-mpi -V -R '^TestMpiCpu(Hybrid)?_[1234]$'
+ctest --test-dir build-mpi -V -R '^TestMpiCpu(Hybrid)?(Overlap)?_[1234]$'
 ```
 
 If FindMPI locates the MPICH libraries but Apple Clang cannot find
@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 9 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 10 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -139,8 +139,8 @@ Every rank must specify the same positive integer, at most the logical
 processor count reported by its host. This per-rank check does not prevent
 oversubscription across ranks. Plan rank placement and affinity for the
 total number of workers on each host. The MPI initialization thread waits
-while workers compute and remains the only thread making MPI calls,
-including profiling calls. Neighbor searches, migration, bonded evaluation
+or drives the forward exchange while workers compute. Only this thread
+makes MPI calls, including profiling calls. Neighbor searches, migration, bonded evaluation
 and Verlet updates still run on that thread.
 
 For each selected nonbonded term, workers share the immutable candidate
@@ -159,6 +159,40 @@ allocation capacity. Single-thread execution avoids this storage.
 The kernel skips private force buffers when forces are not requested.
 Verlet can still require forces for a kinetic energy report. Disabled
 nonbonded groups skip the pool and the nonbonded exchange.
+
+## Overlapping halo exchange with pair evaluation
+
+The `OverlapHalo` Context property accepts `"true"` or `"false"` (default).
+Use the same setting on every rank. The following example uses four
+workers per rank and the double-precision pair evaluator.
+
+```cpp
+Context context(system, integrator, Platform::getPlatformByName("MpiCpu"),
+                {{"Threads", "4"}, {"OverlapHalo", "true"}});
+```
+
+During the active ghost scan, save a contiguous run of candidates with
+both endpoints owned locally. Use the longest run up to a limit of
+4,096 candidates per worker. Recompute this interval whenever the
+candidate slots change, including a change in ownership. The interval
+requires two indices. The original list, its ordering and exclusion
+cache stay intact.
+
+On list reuse or repair the first selected nonbonded term posts the
+coordinate exchange. The single-thread path evaluates the saved range
+before waiting. With a pool, workers divide this range while the MPI
+thread waits and unpacks. The controlling thread then releases a mutex
+so workers can start the remaining blocks. A block spanning the saved
+interval is split in two. Each candidate is visited once per term.
+Later terms reuse the same coordinates. Reverse forces, bonded payloads
+and migration still complete synchronously.
+
+The full build already has current positions. A rank without active
+links has no transfer. A rank with no independent range waits immediately.
+Disabling overlap restores the immediate exchange in force preparation.
+Early evaluation can change floating-point addition order. A nonblocking
+send or receive does not guarantee background progress. Performance
+depends on the MPI implementation, local work and rank imbalance.
 
 ## Ownership and memory
 
@@ -308,6 +342,7 @@ traces must agree with both worker counts and exhaustive enumeration.
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
 | 10 particles with three crossings | New and retained rows, a masked term across repairs, exact search counts, cumulative displacement and a large jump against Reference |
 | Five particles at a periodic seam | Opposite crossings, promotion from the extra snapshot margin, inactive ghosts and an original candidate entering cutoff |
+| 62 particles at a seam | Blocking and overlapped Contexts, empty ranks, masked groups, dynamic parameters, migration, pair coverage and payload counts |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
@@ -332,7 +367,7 @@ python3 platforms/mpi_cpu/tests/prepare_popc.py \
   "$OPENMICRON/tests/fixtures/isolf_physics" build-mpi/mpi-popc
 cmake -S . -B build-mpi -DOPENMM_MPI_CPU_POPC_FIXTURE="$PWD/build-mpi/mpi-popc"
 cmake --build build-mpi --target TestMpiCpu --parallel 4
-ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc(Hybrid)?_[1234]$'
+ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc(Hybrid)?(Overlap)?_[1234]$'
 ```
 
 The exporter checks all three input file hashes. Rerun it to generate
@@ -344,7 +379,8 @@ custom nonbonded force with a 4 × 4 table and 896 exclusions in group 3.
 The fixture has no barostat or center-of-mass motion remover.
 
 Three frames, four rank counts, three cell scales and seven nonempty
-group selections give 252 static cases per kernel and thread count. Masks 2, 4 and 8 isolate each
+group selections give 252 static cases per kernel, thread count and
+overlap setting. Masks 2, 4 and 8 isolate each
 term. Masks 6, 10 and 12 use sums of two saved terms. Mask 14 uses the
 saved full-system energy and forces directly. The test checks each local
 bond and angle index, ownership, the set size of distinct remote endpoints
@@ -382,5 +418,6 @@ workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
 payload counts and tests of interactions across tile boundaries.
 See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md),
 the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md),
-the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md)
-and the [sparse exchange comparison](benchmarks/PR11_RESULTS.md).
+the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md),
+the [sparse exchange comparison](benchmarks/PR11_RESULTS.md)
+and the [overlap comparison](benchmarks/PR12_RESULTS.md).

@@ -69,6 +69,7 @@ void testPreflight(Platform& platform) {
     reject("constraints", [](System& s, auto&, auto&) { s.addConstraint(0, 0, 1); });
     reject("properties", [](auto&, auto&, auto& p) { p["Invalid"] = "1"; });
     reject("NonbondedKernel", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "Unknown"; });
+    reject("OverlapHalo", [](auto&, auto&, auto& p) { p["OverlapHalo"] = "sometimes"; });
     for (const string value : {"", "-1", "0", "3.5", "2x", "99999999999999999999"})
         reject("Threads", [&](auto&, auto&, auto& p) { p["Threads"] = value; });
     reject("positive", [](System& s, auto&, auto&) { s.setParticleMass(0, 0); });
@@ -80,6 +81,9 @@ void testPreflight(Platform& platform) {
         reject("settings differ", [](System& s, auto&, auto&) { s.setParticleMass(3, 7); });
         reject("settings differ", [](auto&, auto& v, auto&) { v.setStepSize(0.002); });
         reject("settings differ", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "CpuVector"; });
+        reject("settings differ", [&](auto&, auto&, auto& p) {
+            p["OverlapHalo"] = platform.getPropertyDefaultValue("OverlapHalo") == "true" ? "false" : "true";
+        });
         if (platform.getPropertyDefaultValue("Threads") != "1")
             reject("settings differ", [](auto&, auto&, auto& p) { p["Threads"] = "1"; });
     }
@@ -213,14 +217,19 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rankId);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        require(argc >= 3 && argc <= 6, "Expected plugin paths, optional --threads N and optional POPC directory");
+        require(argc >= 3 && argc <= 7, "Expected plugin paths, optional --overlap, --threads N and optional POPC directory");
         Platform::loadPluginLibrary(argv[1]);
         Platform::loadPluginLibrary(argv[2]);
         auto& platform = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
         require(platform.getPropertyDefaultValue("Threads") == "1", "Unexpected default MPI thread count");
+        require(platform.getPropertyDefaultValue("OverlapHalo") == "false", "Overlap must default to disabled");
         int next = 3;
-        if (argc > 4 && string(argv[3]) == "--threads") {
-            platform.setPropertyDefaultValue("Threads", argv[4]);
+        if (argc > next && string(argv[next]) == "--overlap") {
+            platform.setPropertyDefaultValue("OverlapHalo", "true");
+            next++;
+        }
+        if (argc > next+1 && string(argv[next]) == "--threads") {
+            platform.setPropertyDefaultValue("Threads", argv[next+1]);
             next += 2;
         }
         require(argc == next || argc == next+1, "Invalid test options");

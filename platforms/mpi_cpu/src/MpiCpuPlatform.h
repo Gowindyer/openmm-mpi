@@ -93,6 +93,7 @@ struct MpiCpuData {
     MpiPairDiagnostics diagnostics;
     MpiProfile profile;
     bool recordPairs = false, useCpuVector = false;
+    bool overlapHalo = false;
 };
 
 KernelFactory* createMpiCpuKernelFactory();

@@ -70,8 +70,8 @@ void tile(System& system, int side, vector<Vec3>& positions) {
 }
 
 void run(int argc, char** argv, int rank, int ranks) {
-    require(argc >= 10 && argc <= 12, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
-            "x drift, CPU threads (0 for MPI), optional MPI kernel (Scalar or CpuVector) and optional threads per rank");
+    require(argc >= 10 && argc <= 13, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
+            "x drift, CPU threads (0 for MPI), optional MPI kernel, threads per rank and OverlapHalo (true or false)");
     Platform::loadPluginLibrary(argv[1]);
     Platform::loadPluginLibrary(argv[2]);
     string directory = argv[3];
@@ -116,11 +116,14 @@ void run(int argc, char** argv, int rank, int ranks) {
         properties["Threads"] = to_string(threads);
     else {
         properties["NonbondedKernel"] = kernel;
-        properties["Threads"] = argc == 12 ? argv[11] : "1";
+        properties["Threads"] = argc >= 12 ? argv[11] : "1";
+        if (argc == 13)
+            properties["OverlapHalo"] = argv[12];
     }
     VerletIntegrator verlet(0.001);
     Context context(*system, verlet, platform, properties);
     int workers = stoi(platform.getPropertyValue(context, "Threads"));
+    bool overlap = !threads && platform.getPropertyValue(context, "OverlapHalo") == "true";
     context.setPositions(positions);
     double energyError = 0, forceError = 0;
     {
@@ -154,7 +157,8 @@ void run(int argc, char** argv, int rank, int ranks) {
              << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
              << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes,"
              << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes,activeGhosts,haloPeers,haloIdBytes,haloMaskBytes,"
-             << "snapshotExtraBytes,haloMessages,migrationWindows" << endl;
+             << "snapshotExtraBytes,haloMessages,migrationWindows,overlapHalo,haloRefreshes,overlapSteps,"
+             << "earlyCandidates,earlyPairs,haloWait_s" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
@@ -197,15 +201,19 @@ void run(int argc, char** argv, int rank, int ranks) {
             require(p.workerPairs.size() == size_t(workers) && accumulate(p.workerPairs.begin(), p.workerPairs.end(), 0ULL) == p.pairs,
                     "Incorrect worker count or pair accounting");
             auto limits = minmax_element(p.workerPairs.begin(), p.workerPairs.end());
+            require(p.earlyPairs <= p.earlyCandidates && p.earlyPairs <= p.pairs && p.overlapSteps <= p.haloRefreshes &&
+                    p.haloRefreshes <= steps && (overlap || !p.overlapSteps) &&
+                    p.haloWait <= p.seconds[MpiProfile::MpiGhost]+1e-7, "Invalid halo overlap counters");
             row.insert(row.end(), {double(d.repairs-repairs), double(d.searchedRows-searchedRows),
                                    double(p.referenceVectors*sizeof(Vec3)), double(*limits.first), double(*limits.second),
                                    double(p.peakWorkerForceBytes), double(d.activeGhosts), double(d.haloPeers),
                                    double(p.haloIds*sizeof(int)), double(p.haloMaskBytes),
                                    double(p.snapshotExtraVectors*sizeof(Vec3)), double(p.haloMessages),
-                                   double(p.migrationWindows)});
+                                   double(p.migrationWindows), double(overlap), double(p.haloRefreshes), double(p.overlapSteps),
+                                   double(p.earlyCandidates), double(p.earlyPairs), p.haloWait});
         }
         else
-            row.insert(row.end(), 13, 0);
+            row.insert(row.end(), 19, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
         double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);

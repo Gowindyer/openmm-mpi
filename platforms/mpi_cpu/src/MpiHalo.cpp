@@ -1,5 +1,6 @@
 #include "MpiNeighborList.h"
 #include "openmm/OpenMMException.h"
+#include "openmm/internal/ThreadPool.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -201,9 +202,26 @@ void MpiNeighborList::selectActive(MpiCpuData& data, bool rebuilt, bool changed)
     const int n = data.owned.size();
     vector<unsigned char> used(ghostPositions.size());
     if (changed) {
-        for (const auto& pair : pairs)
-            if (pair.second >= n)
-                used[pair.second-n] = 1;
+        // Find a contiguous run of owned pairs during the existing scan.
+        // Leave the list and its cached exclusion indices in their original
+        // order. Bound the initial work to one normal chunk per worker.
+        localBegin = localEnd = 0;
+        size_t start = 0;
+        const size_t limit = size_t(4096)*(data.pool ? data.pool->getNumThreads() : 1);
+        auto consider = [&](size_t stop) {
+            if (stop-start > localEnd-localBegin && localEnd-localBegin < limit) {
+                localBegin = start;
+                localEnd = min(stop, start+limit);
+            }
+        };
+        for (size_t i = 0; i < pairs.size(); i++) {
+            if (pairs[i].second >= n) {
+                used[pairs[i].second-n] = 1;
+                consider(i);
+                start = i+1;
+            }
+        }
+        consider(pairs.size());
     }
     else {
         for (int slot : recvIndices)
@@ -241,16 +259,49 @@ void MpiNeighborList::selectActive(MpiCpuData& data, bool rebuilt, bool changed)
     }
 }
 
-void MpiNeighborList::exchangePositions(MpiCpuData& data) {
-    for (size_t i = 0; i < sendIndices.size(); i++)
-        sendBuffer[i] = data.owned[sendIndices[i]].position;
-    active.exchange(data, MpiProfile::MpiGhost, MpiExchange::HaloPositions, sendBuffer.data(), recvBuffer.data(), data.vecType);
-    for (size_t i = 0; i < recvIndices.size(); i++)
-        ghostPositions[recvIndices[i]] = recvBuffer[i];
-    if (data.profile.enabled) {
-        data.profile.ghostVectors += sendIndices.size();
-        data.profile.haloMessages += active.outgoing();
+MpiNeighborList::PositionExchange::PositionExchange(MpiCpuData& data) : data(data) {
+    auto& list = *data.neighbors;
+    if (!list.refresh)
+        return;
+    list.refresh = false;
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
+    for (size_t i = 0; i < list.sendIndices.size(); i++)
+        list.sendBuffer[i] = data.owned[list.sendIndices[i]].position;
+    {
+        MpiProfile::Timer mpi(data.profile, MpiProfile::MpiGhost);
+        list.active.post(data, MpiExchange::HaloPositions, list.sendBuffer.data(), list.recvBuffer.data(), data.vecType);
     }
+    pending = true;
+    if (data.overlapHalo && list.localBegin != list.localEnd) {
+        begin = list.localBegin;
+        end = list.localEnd;
+    }
+    if (data.profile.enabled) {
+        data.profile.ghostVectors += list.sendIndices.size();
+        data.profile.haloMessages += list.active.outgoing();
+        data.profile.haloRefreshes++;
+        data.profile.overlapSteps += end > begin;
+        data.profile.earlyCandidates += end-begin;
+    }
+    if (begin == end)
+        finish();
+}
+
+void MpiNeighborList::PositionExchange::finish() {
+    if (!pending)
+        return;
+    auto& list = *data.neighbors;
+    MpiProfile::Timer timer(data.profile, MpiProfile::Ghost);
+    double before = data.profile.seconds[MpiProfile::MpiGhost];
+    {
+        MpiProfile::Timer mpi(data.profile, MpiProfile::MpiGhost);
+        list.active.wait(data);
+    }
+    if (data.profile.enabled)
+        data.profile.haloWait += data.profile.seconds[MpiProfile::MpiGhost]-before;
+    for (size_t i = 0; i < list.recvIndices.size(); i++)
+        list.ghostPositions[list.recvIndices[i]] = list.recvBuffer[i];
+    pending = false;
 }
 
 void MpiNeighborList::returnForces(MpiCpuData& data) {
