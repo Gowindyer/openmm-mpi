@@ -18,6 +18,8 @@ struct MpiProfile {
     std::array<double, Count> seconds{};
     std::uint64_t pairs = 0, ghostVectors = 0, reverseVectors = 0, migrants = 0, calls = 0;
     std::uint64_t referenceVectors = 0;
+    std::uint64_t haloIds = 0, haloMaskBytes = 0, snapshotExtraVectors = 0;
+    std::uint64_t haloMessages = 0, migrationWindows = 0;
     std::vector<std::uint64_t> workerPairs;
     std::uint64_t peakWorkerForceBytes = 0;
     bool enabled = false;

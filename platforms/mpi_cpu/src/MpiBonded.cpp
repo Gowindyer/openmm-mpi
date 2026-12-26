@@ -108,8 +108,8 @@ void MpiBonded::buildRoutes(MpiCpuData& data) {
             ids.push_back(id);
         }
     sendIndices = vector<int>(sends);
-    data.profile.call(MpiProfile::MpiRoutes, MPI_Alltoallv, ids.data(), recvCounts.data(), recvOffsets.data(), MPI_INT,
-                      sendIndices.data(), sendCounts.data(), sendOffsets.data(), MPI_INT, data.comm);
+    exchange.configure(sendCounts, sendOffsets, recvCounts, recvOffsets);
+    exchange.exchange(data, MpiProfile::MpiRoutes, MpiExchange::BondIds, ids.data(), sendIndices.data(), MPI_INT, true);
     for (int& id : sendIndices)
         id = slots.at(id);
     for (auto& list : tasks)
@@ -136,8 +136,7 @@ void MpiBonded::prepare(MpiCpuData& data, bool includeForces) {
         buffer[i] = data.owned[sendIndices[i]].position;
     if (data.profile.enabled)
         data.profile.ghostVectors += buffer.size();
-    data.profile.call(MpiProfile::MpiGhost, MPI_Alltoallv, buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType,
-                      ghostPositions.data(), recvCounts.data(), recvOffsets.data(), data.vecType, data.comm);
+    exchange.exchange(data, MpiProfile::MpiGhost, MpiExchange::BondPositions, buffer.data(), ghostPositions.data(), data.vecType);
     if (includeForces)
         fill(ghostForces.begin(), ghostForces.end(), Vec3());
 }
@@ -212,8 +211,7 @@ void MpiBonded::returnForces(MpiCpuData& data) {
     MpiProfile::Timer timer(data.profile, MpiProfile::Reverse);
     if (data.profile.enabled)
         data.profile.reverseVectors += ghostForces.size();
-    data.profile.call(MpiProfile::MpiReverse, MPI_Alltoallv, ghostForces.data(), recvCounts.data(), recvOffsets.data(), data.vecType,
-                      buffer.data(), sendCounts.data(), sendOffsets.data(), data.vecType, data.comm);
+    exchange.exchange(data, MpiProfile::MpiReverse, MpiExchange::BondForces, ghostForces.data(), buffer.data(), data.vecType, true);
     for (size_t i = 0; i < sendIndices.size(); i++)
         data.forces[sendIndices[i]] += buffer[i];
 }

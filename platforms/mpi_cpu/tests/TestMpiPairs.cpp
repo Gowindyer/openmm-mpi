@@ -409,7 +409,14 @@ void testMigrationRepair(MpiCpuPlatform& platform, int rank, int size, const str
     for (int step = 1; step <= 10; step++) {
         advance(1);
         // Group 2 misses two repairs. Its old exclusion indices are stale.
+        platform.startProfiling(mpi);
         verify(step <= 3 ? 2 : -1);
+        auto profile = platform.stopProfiling(mpi);
+        bool promoted = size > 1 && (step == 1 || step == 3 || step == 6);
+        int notices = total(profile.haloIds);
+        check(promoted ? notices > 0 && notices < 10 : notices == 0, "Expected only promoted halo IDs");
+        check(!profile.referenceVectors && !profile.snapshotExtraVectors, "Repair resent snapshot coordinates");
+        check(profile.reverseVectors == size_t(stats.activeGhosts), "Inactive ghost returned a force");
         int crossings = size == 1 ? 0 : 1+(step >= 3)+(step >= 6);
         check(stats.builds == 1 && stats.repairs == crossings, "Wrong migration action");
         check(total(stats.searchedRows) == 10+crossings, "Unexpected number of anchor searches");
@@ -469,6 +476,57 @@ void testRemoteMigration(MpiCpuPlatform& platform, int rank, int size, const str
     }
 }
 
+void testHaloPromotion(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    if (size < 2)
+        return;
+    // A and B cross the seam in opposite directions. Their initial partner
+    // at -1.23 is in the extra snapshot margin on rank zero, outside R=1.2.
+    // The new anchor needs that buffered pair after the crossing. A third
+    // particle at 0.985 enters the physical cutoff while the list is reused.
+    System system;
+    makeBox(system, 5);
+    addTerm(system, 1, 1);
+    VerletIntegrator verlet(0.01), referenceVerlet(0.01);
+    verlet.setIntegrationForceGroups(0);
+    referenceVerlet.setIntegrationForceGroups(0);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
+    platform.recordPairs(mpi, true);
+    unique_ptr<Context> reference;
+    vector<Vec3> x, v;
+    if (!rank) {
+        x = {{-0.05, 0, 0}, {0.04, 0.4, 0}, {-1.23, 0, 0}, {0.985, 0, 0}, {-0.9, 1.8, 0}};
+        v = {{2, 0, 0}, {-2, 0, 0}, {}, {}, {}};
+        reference.reset(new Context(system, referenceVerlet, Platform::getPlatformByName("Reference")));
+        reference->setPositions(x);
+        reference->setVelocities(v);
+    }
+    mpi.setPositions(x);
+    mpi.setVelocities(v);
+    const auto& d = platform.getPairDiagnostics(mpi);
+    for (int step : {0, 1, 2, 4}) {
+        if (step) {
+            int advance = step == 4 ? 2 : 1;
+            verlet.step(advance);
+            if (reference)
+                referenceVerlet.step(advance);
+        }
+        platform.startProfiling(mpi);
+        auto state = mpi.getState(fields);
+        auto p = platform.stopProfiling(mpi);
+        verifyPairs(platform, mpi, state, rank, size, -1);
+        if (reference)
+            compareState(state, reference->getState(fields), kernel == "Scalar" ? 1e-10 : 5e-5);
+        check(d.builds == 1 && !p.referenceVectors, "Changed the frozen snapshot");
+        unsigned long long totals[] = {d.candidates, size_t(d.ghosts), size_t(d.activeGhosts),
+                                       p.ghostVectors, p.reverseVectors, p.snapshotExtraVectors};
+        MPI_Allreduce(MPI_IN_PLACE, totals, 6, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        check(totals[0] == 4 && totals[2] < totals[1], "Incorrect active halo or missing buffered pair");
+        check(totals[4] == totals[2] && totals[3] == totals[4]+totals[5], "Snapshot payload mismatch");
+        if (step == 4)
+            check(d.repairs > 0 && (rank != 0 || d.activeGhosts >= 2), "Promoted anchor lost a remote partner");
+    }
+}
+
 void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
     // A sparse halo in a box much wider than the cutoff. Every particle
     // has six nearest neighbors at r=1 and all further shells are outside.
@@ -497,10 +555,13 @@ void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
         for (int x = 0; x < nx; x++) {
             double center = (rank+0.5)*nx/size;
             double distance = abs(remainder(x+0.5-center, nx))-0.5*nx/size;
-            if (distance > 0 && distance < 1.32)
+            if (distance > 0 && distance < 1.43)
                 expected += ny*nz;
         }
         check(stats.ghosts == expected, "Halo includes interior particles or misses boundary layers");
+        check(stats.haloPeers == min(size-1, 2), "Contacted a non-neighbor slab");
+        check(stats.activeGhosts == (size == 1 ? 0 : (rank == 0 ? 2 : int(rank < size-1))*ny*nz),
+              "Lattice should request only the forward plane and rank zero's periodic plane");
         int localPairs = stats.candidates, total = 0, maxPairs = 0, ghosts = 0;
         MPI_Reduce(&localPairs, &total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&localPairs, &maxPairs, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
@@ -737,6 +798,7 @@ void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
         testSkin(platform, rank, size, kernel);
         testMigrationRepair(platform, rank, size, kernel);
         testRemoteMigration(platform, rank, size, kernel);
+        testHaloPromotion(platform, rank, size, kernel);
     }
     testLocalHalo(platform, rank, size);
 }

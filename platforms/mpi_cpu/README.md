@@ -33,7 +33,7 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 8 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 9 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
@@ -166,8 +166,12 @@ Before the first position assignment, each rank holds a block of global
 IDs. Position assignment and every Verlet step route particles to equal
 slabs along x, with periodic wrapping used to select the owner. The
 stored coordinates stay unwrapped. Each migrating record includes the
-global ID, position and velocity. An all-to-all count exchange followed by
-`MPI_Alltoallv` handles empty ranks and jumps across multiple slabs.
+global ID, position and velocity. One reduction selects the migration path.
+When nobody moves, ranks skip the payload and bonded directory update.
+For adjacent moves only the two periodic neighbors exchange counts, with
+one unique peer at two ranks. For longer jumps, including position
+assignment, an all-to-all count exchange discovers arbitrary sources.
+Both paths send particle records directly to the final owners.
 
 ## Bonded communication
 
@@ -185,16 +189,17 @@ bounding the cross product norm in the force denominator below by
 
 For systems with harmonic forces, each rank stores a static topology
 indexed by the particle responsible for each interaction, plus one integer
-owner per particle. Following migration
-each rank contributes its arrival count to an `MPI_Allgather`. If any
-particle moved, an `MPI_Allgatherv` distributes just the arriving global
+owner per particle. When particles migrate, each rank contributes its
+arrival count to an `MPI_Allgather`. An `MPI_Allgatherv` distributes the arriving global
 IDs, grouped by new owner. Every rank invalidates its routes, including
 ranks that neither sent nor received a particle. Directory storage is
 O(N) per rank and topology storage is O(bonds + angles). These replicated
 costs and collective exchanges limit scaling.
 
 At the next selected bonded evaluation, ranks rebuild local tasks and
-request each remote ID once across all bonds and angles. Selecting any
+request each remote ID once across all bonds and angles. An all-to-all
+count discovery at route construction supports arbitrary bonded partners.
+IDs, coordinates and returned forces travel only on nonempty links. Selecting any
 harmonic group refreshes this entire shared set of coordinates, while
 only selected interactions contribute. When forces are needed, the
 reverse exchange sums contributions for each requested endpoint and
@@ -204,10 +209,12 @@ only nonbonded groups skips the bonded path, and vice versa.
 
 ## Halo, neighbor list and forces
 
-1. Set the skin to 20% of the largest cutoff. At a full build, send each owned
-   particle's ID and coordinates to every other slab within the largest
-   cutoff plus skin, including periodic images. A destination receives each
-   particle at most once. Multiple slabs may fit within the halo.
+1. Set the skin to 20% of the largest cutoff. The candidate search radius
+   is `R = maxCutoff + skin`. At a full build, send each owned particle's ID
+   and coordinates to every other slab within `R + skin/2`, including periodic
+   images. A destination receives each particle at most once. The sparse
+   count stencil allows `R + skin` between slabs because the sender can
+   move up to half a skin after the build. It can span several slabs.
 2. Bin owned particles and ghosts into a sparse 3D grid. The optional
    `CellScale` property accepts `"0.5"`, `"1"` (default) or `"2"` and scales
    the target cell width relative to the halo radius. Actual cells tile
@@ -216,8 +223,11 @@ only nonbonded groups skips the bonded path, and vice versa.
    global IDs of both owned particles and ghosts.
 3. Only the owner of the lower global ID lists a pair. Each selected term
    independently applies exclusions and its strict minimum-image cutoff.
-   The list is shared across terms. Refresh ghost coordinates on every
-   selected nonbonded evaluation and test current distances. CpuVector
+   The list is shared across terms. Mark a ghost active if a buffered
+   candidate references it, even outside the physical cutoff or when
+   the current mask skips a term. Exchange one byte per snapshot ghost
+   when establishing or repairing routes. On subsequent evaluations
+   refresh only active coordinates and test current distances. CpuVector
    duplicates a valid lane in a partial batch and discards the padding
    before accumulation.
 4. Accumulate forces on both endpoints. Complete both selected reverse
@@ -233,9 +243,13 @@ action requested by any rank.
 
 * **Reuse** keeps the current list and routes if no ownership changed and
   all particles remain within half the skin of their build coordinates.
-* **Repair** refreshes routes on all ranks after a short crossing. The new
-  owner recovers the original build coordinates by global ID from its
-  owned and ghost snapshot. Each rank remaps retained pairs to current
+* **Repair** preserves the snapshot after a short crossing. The new
+  owner looks up each promoted ID's build position locally and sends
+  just that ID to its other snapshot holders. They remove its old route
+  and append it under the new owner, in the sender's order. Unaffected
+  ranks reuse their candidate list and active slots. All ranks participate
+  in refreshing request masks, since a neighbor can need different exports.
+  Ranks with changed slots remap retained pairs to current
   slots, drops rows for departed anchors and searches only the newly
   owned anchors. A row contains all buffered pairs with a given lower ID.
   Ranks with new anchors bin the local snapshot again. A missing partner
@@ -244,11 +258,11 @@ action requested by any rank.
   assignment, a missing arrival in the snapshot or a displacement of at
   least half the skin. Only a full build resets the displacement origin.
 
-Let `R = maxCutoff + skin`. At a repair, the original coordinate of any
-current anchor lies less than half a skin outside its current slab. Sending
-partners by **build coordinate** to slabs within `R + skin/2` covers the
-entire original search sphere. Ranks exchange these build coordinates
-once for the repair and then exchange current coordinates for evaluation.
+At a repair, the original coordinate of a current anchor can lie less
+than half a skin outside its current slab. The extra snapshot margin
+covers the entire original search sphere. Every slab that can own the
+particle before a rebuild already has its frozen coordinate. A repair
+therefore needs no retransmission of build coordinates.
 All retained and new rows thus refer to the same time. With both particles
 moving less than half the skin, any pair now within cutoff was within
 `R` at the build. This bound also applies through repeated crossings.
@@ -262,8 +276,10 @@ missed multiple generations refreshes its cache over the whole local list.
 The local state contains owned records, forces, ghost data, communication
 routes and buffered pairs. The `System`, static parameter tables and
 exclusions are replicated. Rank 0 allocates temporary global buffers for
-input, output and temperature initialization. Stepping uses `MPI_Alltoallv`
-with zero counts for unrelated ranks and collective checks on every step.
+input, output and temperature initialization. Payloads use posted receives
+and sends with explicit peer ranks and distinct tags on the Context's
+private communicator. The controlling thread waits for each phase to finish
+before consuming buffers. Collective checks still occur on every step.
 Small boxes can require every remote particle as a ghost. The prototype
 uses fixed MPI slabs. Dynamic work distribution is local to a rank.
 
@@ -291,6 +307,7 @@ traces must agree with both worker counts and exhaustive enumeration.
 | 4 particles with harmonic bonds | Bond-only and mixed 12-step trajectories, a remote endpoint shared with angles beyond the halo, group masks, migration and coincident bond endpoints |
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
 | 10 particles with three crossings | New and retained rows, a masked term across repairs, exact search counts, cumulative displacement and a large jump against Reference |
+| Five particles at a periodic seam | Opposite crossings, promotion from the extra snapshot margin, inactive ghosts and an original candidate entering cutoff |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
 | 64 × 32 × 32 periodic Lennard-Jones lattice | Analytical energy, zero net force on each particle, 196,608 nearest-neighbor pairs and the exact number of ghosts per slab |
@@ -364,5 +381,6 @@ The [tiled iSoLF benchmark](benchmarks/README.md) runs the same fixed-box
 workload on CPU and MpiCpu, with per-rank phase timings, MPI call times,
 payload counts and tests of interactions across tile boundaries.
 See the [Scalar and CpuVector comparison](benchmarks/PR8_RESULTS.md),
-the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md)
-and the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md).
+the [migration and exclusion cache comparison](benchmarks/PR9_RESULTS.md),
+the [hybrid CPU measurements](benchmarks/PR10_RESULTS.md)
+and the [sparse exchange comparison](benchmarks/PR11_RESULTS.md).

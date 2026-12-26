@@ -2,6 +2,7 @@
 #define OPENMM_MPIBONDED_H_
 
 #include "MpiCpuPlatform.h"
+#include "MpiExchange.h"
 
 namespace OpenMM {
 
@@ -33,6 +34,7 @@ private:
     std::vector<Interaction> interactions;
     std::vector<std::vector<Task>> tasks;
     bool dirty = true;
+    MpiExchange exchange;
     std::vector<int> sendCounts, recvCounts, sendOffsets, recvOffsets, sendIndices;
     std::vector<Vec3> ghostPositions, ghostForces, buffer;
 };

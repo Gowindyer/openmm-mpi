@@ -1,5 +1,6 @@
 #include "MpiCpuPlatform.h"
 #include "MpiBonded.h"
+#include "MpiExchange.h"
 #include "MpiNeighborList.h"
 #include "openmm/CustomNonbondedForce.h"
 #include "openmm/HarmonicAngleForce.h"
@@ -168,14 +169,39 @@ void MpiCpuData::migrate() {
     if (size == 1)
         return;
     MpiProfile::Timer timer(profile, MpiProfile::Migrate);
-    // Send directly to the final owner, including multi-slab and periodic jumps.
+    // Skip both the particle payload and the bonded directory when no ID
+    // moved. A jump beyond the ring can occur on setPositions or a long step.
+    enum { Stationary, Adjacent, Distant };
+    int mode = Stationary;
+    const int left = rank ? rank-1 : size-1, right = (rank+1)%size;
     vector<int> sendCounts(size), recvCounts(size);
     for (const auto& p : owned) {
         int dest = owner(p.position[0]);
-        if (dest != rank)
+        if (dest != rank) {
             sendCounts[dest]++;
+            if (dest != left && dest != right)
+                mode = Distant;
+            else if (mode == Stationary)
+                mode = Adjacent;
+        }
     }
-    profile.call(MpiProfile::MpiMigrate, MPI_Alltoall, sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, comm);
+    profile.call(MpiProfile::MpiMigrate, MPI_Allreduce, MPI_IN_PLACE, &mode, 1, MPI_INT, MPI_MAX, comm);
+    if (mode == Stationary)
+        return;
+    if (profile.enabled)
+        profile.migrationWindows++;
+    MpiExchange exchange;
+    if (mode == Adjacent) {
+        vector<int> counts(size), offsets(size);
+        counts[left] = counts[right] = 1;
+        offsets[left] = left;
+        offsets[right] = right;
+        exchange.configure(counts, offsets, counts, offsets);
+        exchange.exchange(*this, MpiProfile::MpiMigrate, MpiExchange::MigrationCounts,
+                          sendCounts.data(), recvCounts.data(), MPI_INT);
+    }
+    else
+        profile.call(MpiProfile::MpiMigrate, MPI_Alltoall, sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, comm);
     auto sendOffsets = displacements(sendCounts);
     auto recvOffsets = displacements(recvCounts);
     int outgoing = sendOffsets.back()+sendCounts.back();
@@ -189,8 +215,8 @@ void MpiCpuData::migrate() {
     }
     if (profile.enabled)
         profile.migrants += outgoing;
-    profile.call(MpiProfile::MpiMigrate, MPI_Alltoallv, send.data(), sendCounts.data(), sendOffsets.data(), particleType,
-                 recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
+    exchange.configure(sendCounts, sendOffsets, recvCounts, recvOffsets);
+    exchange.exchange(*this, MpiProfile::MpiMigrate, MpiExchange::Migration, send.data(), recv.data(), particleType);
     // A move between two other ranks can change this rank's bonded routes.
     if (bonded)
         bonded->updateOwners(*this, recv);

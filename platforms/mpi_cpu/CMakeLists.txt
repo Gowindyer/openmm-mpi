@@ -3,7 +3,7 @@ if(NOT OPENMM_BUILD_SHARED_LIB)
 endif()
 
 add_library(OpenMMMpiCpu SHARED src/MpiCpuPlatform.cpp src/MpiCpuData.cpp src/MpiCpuKernels.cpp
-            src/MpiNeighborList.cpp src/MpiCustomNonbonded.cpp src/MpiBonded.cpp)
+            src/MpiNeighborList.cpp src/MpiHalo.cpp src/MpiCustomNonbonded.cpp src/MpiBonded.cpp)
 # Lepton's compiled expression layout depends on the core's JIT configuration.
 set_target_properties(OpenMMMpiCpu PROPERTIES COMPILE_FLAGS "${EXTRA_COMPILE_FLAGS}")
 target_link_libraries(OpenMMMpiCpu PRIVATE OpenMM MPI::MPI_CXX)
