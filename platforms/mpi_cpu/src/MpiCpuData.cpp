@@ -134,6 +134,8 @@ void MpiCpuData::setField(const vector<Vec3>& values, Vec3 Particle::*field) {
     for (size_t i = 0; i < local.size(); i++)
         owned[i].*field = local[i];
     if (field == &Particle::position) {
+        if (balance.active())
+            balance.reset(*this);
         if (neighbors)
             neighbors->invalidate();
         migrate();
@@ -162,6 +164,8 @@ int MpiCpuData::owner(double x) const {
     double wrapped = fmod(x, box[0][0]);
     if (wrapped < 0)
         wrapped += box[0][0];
+    if (balance.active())
+        return balance.slab(wrapped/box[0][0]);
     return min(size-1, int((wrapped/box[0][0])*size));
 }
 

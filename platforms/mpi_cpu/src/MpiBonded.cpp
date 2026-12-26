@@ -161,6 +161,10 @@ void MpiBonded::compute(MpiCpuData& data, int force, bool periodic, bool include
     };
     for (const auto& task : tasks[force]) {
         const auto& entry = interactions[task.interaction];
+        if (data.balance.sampling) {
+            int anchor = (task.c >= 0 || entry.b < entry.a) ? task.b : task.a;
+            data.balance.work[0][anchor]++;
+        }
         Vec3 u = displacement(task.a, task.b);
         if (task.c < 0) {
             if (data.recordPairs)

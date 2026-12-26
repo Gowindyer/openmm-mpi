@@ -162,6 +162,7 @@ void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system
             return;
         auto report = [&](const string& name, const TrajectoryErrors& result, const TrajectoryErrors& limit) {
             cout << "POPC trajectory kernel=" << kernel << " ranks=" << size << " threads=" << platform.getPropertyValue(mpi, "Threads")
+                 << " overlap=" << platform.getPropertyValue(mpi, "OverlapHalo")
                  << " steps=" << steps << " migrations=" << migrations
                  << " builds=" << stats.builds << " repairs=" << stats.repairs << " bondBuilds=" << stats.bondBuilds
                  << " against=" << name << " energyError=" << result.energy
@@ -282,6 +283,7 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
                         errors.compare(*result, frame.expected.at(mask));
                     cout << "POPC " << frame.label << " kernel=" << kernel << " ranks=" << size
                          << " threads=" << platform.getPropertyValue(context, "Threads") << " cellScale=" << scale
+                         << " overlap=" << platform.getPropertyValue(context, "OverlapHalo")
                          << " mask=" << mask << " bonds=" << totals[3] << " angles=" << totals[4] << " bondGhosts=" << totals[5]
                          << " candidates=" << totals[0] << " pairs=" << totals[1] << " ghosts=" << totals[2]
                          << " builds=" << stats.builds << " bondBuilds=" << stats.bondBuilds

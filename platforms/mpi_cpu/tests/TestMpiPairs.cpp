@@ -1,11 +1,14 @@
 #include "MpiTestUtils.h"
 #include "openmm/CustomNonbondedForce.h"
+#include "openmm/HarmonicAngleForce.h"
+#include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/PeriodicTorsionForce.h"
 #include "openmm/System.h"
 #include "openmm/VerletIntegrator.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -136,6 +139,123 @@ void compareState(const State& actual, const State& ref, double tol) {
 }
 
 namespace {
+// Equal particle counts conceal the 496 short-range pairs in slab zero.
+void testUnequalWork(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    System system;
+    makeBox(system, 32*size);
+    addTerm(system, 0.4, 1).addExclusion(0, 1);
+    vector<Vec3> pos;
+    if (rank == 0) {
+        for (int i = 0; i < 32; i++)
+            pos.emplace_back(0.12+0.01*i, 1, 1);
+        for (int r = 1; r < size; r++)
+            for (int i = 0; i < 32; i++)
+                pos.emplace_back((r+0.5)*6/size, 0.6*(i%8), 0.7*(i/8));
+    }
+    for (string mode : {"Particles", "PairWork"}) {
+        VerletIntegrator integrator(0.0001);
+        Context mpi(system, integrator, platform, {{"NonbondedKernel", kernel}, {"LoadBalance", mode},
+                                                  {"BalanceInterval", "2"}});
+        mpi.setPositions(pos);
+        platform.recordPairs(mpi, true);
+        integrator.step(1);
+        // A masked energy query must neither consume nor contaminate a sample.
+        mpi.getState(State::Energy, false, 0);
+        mpi.getState(State::Energy);
+        const auto& d = platform.getPairDiagnostics(mpi);
+        check(d.balanceChecks == 0, "getState advanced balance interval");
+        integrator.step(1);
+        auto state = mpi.getState(fields);
+        verifyPairs(platform, mpi, state, rank, size, -1);
+        if (size == 1) {
+            check(d.balanceChecks == 0 && d.cuts.empty(), "Single rank should skip balancing");
+            continue;
+        }
+        check(d.balanceChecks == 1, "Unexpected balance cadence");
+        if (mode == "Particles") {
+            check(d.rebalances == 0 && d.imbalanceBefore == 1, "Uniform particle counts triggered migration");
+            continue;
+        }
+        check(d.rebalances == 1, "Hidden pair imbalance was not corrected");
+        int peak = int(platform.getOwnedIds(mpi).size()+d.evaluated.size());
+        MPI_Allreduce(MPI_IN_PLACE, &peak, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        near(d.imbalanceBefore, (32+495)*double(size)/(32*size+495), 1e-12, "initial pair weight");
+        near(d.imbalanceAfter, peak*double(size)/(32*size+495), 1e-12, "predicted pair weight");
+        check(d.imbalanceAfter <= 0.9*d.imbalanceBefore, "Cut did not reduce actual peak work");
+        if (rank == 0)
+            cout << "Equal counts ranks=" << size << " kernel=" << kernel << " peak/mean "
+                 << d.imbalanceBefore << " -> " << d.imbalanceAfter << endl;
+    }
+}
+
+// Translate a narrow cluster through the periodic seam and across the new
+// boundaries. Compare every step against an independent serial trajectory.
+void testMovingCuts(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    System system;
+    makeBox(system, 96);
+    addTerm(system, 1.23, 1).addExclusion(0, 95);
+    addTerm(system, 0.73, 2).addExclusion(5, 7);
+    auto* bonds = new HarmonicBondForce();
+    system.addForce(bonds);
+    bonds->setUsesPeriodicBoundaryConditions(true);
+    bonds->addBond(95, 1, 1.1, 2);
+    auto* angles = new HarmonicAngleForce();
+    system.addForce(angles);
+    angles->setUsesPeriodicBoundaryConditions(true);
+    angles->addAngle(1, 77, 20, 1.1, 0.7);
+    vector<Vec3> pos, vel;
+    VerletIntegrator serial(0.001), verlet(0.001);
+    unique_ptr<Context> reference;
+    if (rank == 0) {
+        for (int i = 0; i < 96; i++) {
+            pos.emplace_back(-0.047+0.009*i, 0.21*(i%9), 0.27*(i%7));
+            vel.emplace_back(72, 0, 0);
+        }
+        reference = make_unique<Context>(system, serial, Platform::getPlatformByName("Reference"));
+        reference->setPositions(pos);
+        reference->setVelocities(vel);
+    }
+    Context mpi(system, verlet, platform, {{"LoadBalance", "PairWork"}, {"BalanceInterval", "2"},
+                                          {"NonbondedKernel", kernel}});
+    check(platform.getPropertyValue(mpi, "LoadBalance") == "PairWork" &&
+          platform.getPropertyValue(mpi, "BalanceInterval") == "2", "Wrong load balance properties");
+    mpi.setPositions(pos);
+    mpi.setVelocities(vel);
+    platform.recordPairs(mpi, true);
+    const auto& d = platform.getPairDiagnostics(mpi);
+    auto original = d.cuts;
+    for (int step = 0; step <= 8; step++) {
+        if (step) {
+            verlet.step(1);
+            if (rank == 0)
+                serial.step(1);
+        }
+        for (int mask : {-1, 2}) {
+            State state = mpi.getState(fields, false, mask);
+            verifyPairs(platform, mpi, state, rank, size, mask);
+            verifyBonded(platform, mpi, mask);
+            if (rank == 0)
+                compareState(state, reference->getState(fields, false, mask), kernel == "Scalar" ? 1e-9 : 1e-4);
+        }
+        if (size > 1) {
+            check(d.balanceChecks == step/2 && int(d.cuts.size()) == size+1 &&
+                  adjacent_find(d.cuts.begin(), d.cuts.end(), greater_equal<int>()) == d.cuts.end(),
+                  "Invalid cuts or balance cadence");
+        }
+    }
+    if (size > 1)
+        check(d.rebalances >= 2 && d.repairs > 0, "Moving cluster did not exercise repeated cuts and repair");
+    verlet.step(1);
+    mpi.setPositions(pos);
+    check(d.cuts == original, "setPositions did not reset cuts");
+    int checks = d.balanceChecks;
+    verlet.step(1);
+    check(d.balanceChecks == checks, "setPositions did not reset cadence");
+    auto state = mpi.getState(fields);
+    verifyPairs(platform, mpi, state, rank, size, -1);
+    verifyBonded(platform, mpi, -1);
+}
+
 void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
     System system;
     makeBox(system, 256);
@@ -190,6 +310,65 @@ void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kerne
                          << " ghosts/owned=" << allGhosts/256.0 << " max/mean pair work=" << maxWork*double(size)/total << endl;
             }
         }
+    }
+}
+
+void testOverlap(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    // Local clusters straddle the seam. Other ranks are empty. Move a
+    // particle on every step so a stale receive buffer changes the force.
+    System system;
+    makeBox(system, 62);
+    addTerm(system, 0.65, 1).addExclusion(4, 5);
+    addTerm(system, 0.48, 2).addExclusion(0, 61);
+    VerletIntegrator a(0.002), b(0.002);
+    a.setIntegrationForceGroups(0);
+    b.setIntegrationForceGroups(0);
+    Context blocking(system, a, platform, {{"NonbondedKernel", kernel}, {"OverlapHalo", "false"}});
+    Context concurrent(system, b, platform, {{"NonbondedKernel", kernel}, {"OverlapHalo", "true"}});
+    check(platform.getPropertyValue(blocking, "OverlapHalo") == "false" &&
+          platform.getPropertyValue(concurrent, "OverlapHalo") == "true", "OverlapHalo property mismatch");
+    vector<Vec3> x, v;
+    if (rank == 0) {
+        for (int i = 0; i < 62; i++)
+            x.emplace_back((i%2 ? -1 : 1)*(0.11+0.012*(i%7)), 0.08*(i/14), 0.035*(i%11));
+        x[61][0] = -0.005;
+        v.resize(x.size());
+        v[61][0] = 1.1;
+    }
+    for (Context* c : {&blocking, &concurrent}) {
+        c->setPositions(x);
+        c->setVelocities(v);
+        platform.recordPairs(*c, true);
+    }
+    int step = 0;
+    for (int mask : {-1, 2, 0, 4, -1, 2, -1}) {
+        if (step) {
+            a.step(1);
+            b.step(1);
+        }
+        blocking.setParameter("strength", 0.5+0.1*step);
+        concurrent.setParameter("strength", 0.5+0.1*step);
+        platform.startProfiling(blocking);
+        auto expected = blocking.getState(fields, false, mask);
+        auto before = platform.stopProfiling(blocking);
+        platform.startProfiling(concurrent);
+        auto state = concurrent.getState(fields, false, mask);
+        auto after = platform.stopProfiling(concurrent);
+        verifyPairs(platform, concurrent, state, rank, size, mask);
+        if (!rank)
+            compareState(state, expected, kernel == "Scalar" ? 1e-10 : 5e-5);
+        bool active = step && mask && size > 1 && (rank == 0 || rank == size-1);
+        check(!before.overlapSteps && !before.earlyCandidates && !before.earlyPairs,
+              "Blocking mode scheduled early work");
+        check(after.haloRefreshes == size_t(active) && after.overlapSteps == size_t(active) &&
+              (after.earlyPairs > 0) == active && after.earlyPairs <= after.earlyCandidates &&
+              after.earlyPairs <= after.pairs, "Incorrect overlap scheduling or force mask");
+        check(before.pairs == after.pairs && before.ghostVectors == after.ghostVectors &&
+              before.reverseVectors == after.reverseVectors && before.haloMessages == after.haloMessages &&
+              before.calls == after.calls, "Overlap changed the exchange or pair count");
+        if (step == 3 && size > 1)
+            check(platform.getPairDiagnostics(concurrent).repairs == 1, "Missing overlap route repair");
+        step++;
     }
 }
 
@@ -461,7 +640,10 @@ void testRemoteMigration(MpiCpuPlatform& platform, int rank, int size, const str
             mpi.setVelocities(speeds);
             verlet.step(1);
         }
+        platform.startProfiling(mpi);
         auto state = mpi.getState(fields);
+        auto profile = platform.stopProfiling(mpi);
+        check(!profile.earlyPairs && !profile.overlapSteps, "A ghost-only pair ran before completion");
         verifyPairs(platform, mpi, state, rank, size, -1);
         const auto& stats = platform.getPairDiagnostics(mpi);
         check(stats.builds == 1 && stats.repairs == step, "Missing remote route repair");
@@ -791,7 +973,10 @@ void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
     testZeroAttraction(platform, rank, size);
     for (string kernel : {"Scalar", "CpuVector"}) {
         testTables(platform, rank, size, kernel);
+        testUnequalWork(platform, rank, size, kernel);
+        testMovingCuts(platform, rank, size, kernel);
         testCells(platform, rank, size, kernel);
+        testOverlap(platform, rank, size, kernel);
         if (platform.getPropertyDefaultValue("Threads") != "1")
             testThreadBuffers(platform, rank, kernel);
         testLennardJones(platform, rank, size, kernel);
