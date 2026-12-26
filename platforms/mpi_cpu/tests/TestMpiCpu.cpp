@@ -68,6 +68,7 @@ void testPreflight(Platform& platform) {
     reject("Force", [](System& s, auto&, auto&) { s.addForce(new CustomNonbondedForce("r")); });
     reject("constraints", [](System& s, auto&, auto&) { s.addConstraint(0, 0, 1); });
     reject("properties", [](auto&, auto&, auto& p) { p["Invalid"] = "1"; });
+    reject("NonbondedKernel", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "Unknown"; });
     reject("positive", [](System& s, auto&, auto&) { s.setParticleMass(0, 0); });
     reject("orthorhombic", [](System& s, auto&, auto&) {
         s.setDefaultPeriodicBoxVectors(Vec3(8, 0, 0), Vec3(1, 6, 0), Vec3(0, 0, 4));
@@ -76,6 +77,7 @@ void testPreflight(Platform& platform) {
         reject("counts differ", [](System& s, auto&, auto&) { s.addParticle(2); });
         reject("settings differ", [](System& s, auto&, auto&) { s.setParticleMass(3, 7); });
         reject("settings differ", [](auto&, auto& v, auto&) { v.setStepSize(0.002); });
+        reject("settings differ", [](auto&, auto&, auto& p) { p["NonbondedKernel"] = "CpuVector"; });
     }
     System system;
     setup(system, 5);

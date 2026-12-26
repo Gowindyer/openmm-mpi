@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean, median
 
 
-CONFIG = ("platform", "tiles", "particles", "ranks", "threads", "drift", "warmup", "steps")
+CONFIG = ("platform", "kernel", "tiles", "particles", "ranks", "threads", "drift", "warmup", "steps")
 LOCAL = ("nonbonded", "bonded", "neighbors", "routes", "ghost", "reverse", "integrate", "migrate")
 MPI = ("mpiControl", "mpiRoutes", "mpiGhost", "mpiReverse", "mpiMigrate")
 
@@ -28,6 +28,10 @@ def read(paths):
             for row in reader:
                 if None in row or None in row.values():
                     raise ValueError(f"Malformed CSV row in {path}")
+                # Original PR7 logs predate the kernel selector.
+                row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+                if row["kernel"] not in (("CPU",) if row["platform"] == "CPU" else ("Scalar", "CpuVector")):
+                    raise ValueError(f"Invalid kernel in {path}")
                 key = tuple(row[field] for field in CONFIG)
                 repeat, rank = int(row["repeat"]), int(row["rank"])
                 if row["platform"] not in ("CPU", "MpiCpu") or int(row["steps"]) < 1 or repeat < 0:
@@ -35,7 +39,7 @@ def read(paths):
                 ranks = runs[key][repeat]
                 if rank in ranks:
                     raise ValueError(f"Duplicate rank {rank} in {key}, repeat {repeat}")
-                values = {k: float(v) for k, v in row.items() if k != "platform"}
+                values = {k: float(v) for k, v in row.items() if k not in ("platform", "kernel")}
                 if not all(map(math.isfinite, values.values())) or values["wall_s"] <= 0:
                     raise ValueError(f"Invalid measurement in {path}")
                 values["mpi_s"] = sum(values[k+"_s"] for k in MPI)
@@ -114,18 +118,25 @@ def main():
     phases = []
     runs = read(args.inputs)
     summaries = [summarize(k, v, phases) for k, v in runs.items()]
-    baselines = {}
+    baselines, scalar = {}, {}
     for row in summaries:
+        workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
         if row["ranks"] == row["threads"] == "1":
-            baselines[row["platform"], row["tiles"], row["drift"], row["warmup"], row["steps"]] = row["ms_step"]
+            baselines[row["kernel"], workload] = row["ms_step"]
+        if row["kernel"] == "Scalar":
+            scalar[row["ranks"], workload] = row["ms_step"]
     for row in summaries:
-        baseline = baselines.get((row["platform"], row["tiles"], row["drift"], row["warmup"], row["steps"]))
+        workload = row["tiles"], row["drift"], row["warmup"], row["steps"]
+        baseline = baselines.get((row["kernel"], workload))
         if baseline:
             row["speedup"] = baseline/row["ms_step"]
             row["efficiency"] = row["speedup"]/(int(row["ranks"])*int(row["threads"]))
+        if row["kernel"] == "CpuVector" and (row["ranks"], workload) in scalar:
+            row["vs_scalar"] = scalar[row["ranks"], workload]/row["ms_step"]
     args.output.mkdir(parents=True, exist_ok=True)
-    write(args.output/"summary.csv", sorted(summaries, key=lambda r: (int(r["particles"]), float(r["drift"]),
-                                                                     r["platform"], int(r["ranks"]), int(r["threads"]))))
+    summaries.sort(key=lambda r: (int(r["particles"]), float(r["drift"]), int(r["steps"]),
+                                  r["platform"], int(r["ranks"]), int(r["threads"]), r["kernel"]))
+    write(args.output/"summary.csv", summaries)
     if phases:
         write(args.output/"phases.csv", phases)
 

@@ -7,6 +7,7 @@
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/kernels.h"
 #include <cmath>
+#include <limits>
 
 using namespace OpenMM;
 using namespace std;
@@ -147,11 +148,11 @@ public:
         data.profile.call(MpiProfile::MpiControl, MPI_Bcast, root.data(), (int) root.size(), MPI_DOUBLE, 0, data.comm);
         int mismatch = root != settings;
         for (double v : settings)
-            if (!isfinite(v))
+            if (!isfinite(v) || (data.useCpuVector && abs(v) > numeric_limits<float>::max()))
                 mismatch = 1;
         data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, data.comm);
         if (mismatch)
-            throw OpenMMException("MpiCpu force requests or global parameters differ across ranks or are nonfinite");
+            throw OpenMMException("MpiCpu force requests or global parameters differ across ranks, are nonfinite or exceed kernel range");
         data.potential = 0;
         data.diagnostics.evaluated.clear();
         data.diagnostics.evaluatedBonds.clear();
@@ -218,7 +219,7 @@ public:
         if (name == ForceKernel::Name())
             return new ForceKernel(name, platform);
         if (name == CalcCustomNonbondedForceKernel::Name())
-            return createMpiCustomNonbondedKernel(platform);
+            return createMpiCustomNonbondedKernel(platform, dataFor(context).useCpuVector);
         if (name == CalcHarmonicBondForceKernel::Name())
             return createMpiHarmonicBondKernel(platform);
         if (name == CalcHarmonicAngleForceKernel::Name())

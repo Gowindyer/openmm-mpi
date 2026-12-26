@@ -133,7 +133,7 @@ void compareState(const State& actual, const State& ref, double tol) {
 }
 
 namespace {
-void testCells(MpiCpuPlatform& platform, int rank, int size) {
+void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
     System system;
     makeBox(system, 256);
     auto& first = addTerm(system, 1.9, 1);
@@ -158,14 +158,15 @@ void testCells(MpiCpuPlatform& platform, int rank, int size) {
     }
     for (string scale : {"0.5", "1", "2"}) {
         VerletIntegrator verlet(0.001);
-        Context mpi(system, verlet, platform, {{"CellScale", scale}});
+        Context mpi(system, verlet, platform, {{"CellScale", scale}, {"NonbondedKernel", kernel}});
+        check(platform.getPropertyValue(mpi, "NonbondedKernel") == kernel, "Wrong kernel property");
         mpi.setPositions(pos);
         platform.recordPairs(mpi, true);
         for (int mask : {-1, 2, 4, 0}) {
             State state = mpi.getState(fields, false, mask);
             verifyPairs(platform, mpi, state, rank, size, mask);
             if (rank == 0)
-                compareState(state, reference->getState(fields, false, mask), 1e-10);
+                compareState(state, reference->getState(fields, false, mask), kernel == "Scalar" ? 1e-10 : 5e-5);
             else
                 check(state.getForces().empty(), "Non-root global force buffer");
             const auto& stats = platform.getPairDiagnostics(mpi);
@@ -184,13 +185,13 @@ void testCells(MpiCpuPlatform& platform, int rank, int size) {
     }
 }
 
-void testLennardJones(MpiCpuPlatform& platform, int rank, int size) {
+void testLennardJones(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
     System system;
     makeBox(system, 8);
     auto& force = addTerm(system, 1.25, 0, true);
     force.addExclusion(5, 4);
     VerletIntegrator verlet(0.002), cpuVerlet(0.002), refVerlet(0.002);
-    Context mpi(system, verlet, platform);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
     platform.recordPairs(mpi, true);
     unique_ptr<Context> cpu, reference;
     vector<Vec3> pos, vel;
@@ -222,7 +223,7 @@ void testLennardJones(MpiCpuPlatform& platform, int rank, int size) {
         auto actual = mpi.getState(fields);
         verifyPairs(platform, mpi, actual, rank, size, -1);
         if (rank == 0) {
-            compareState(actual, reference->getState(fields), 1e-10);
+            compareState(actual, reference->getState(fields), kernel == "Scalar" ? 1e-10 : 5e-5);
             compareState(actual, cpu->getState(fields), 5e-5);
             if (step == 1)
                 check(actual.getPositions()[1][0] > 6, "Expected a crossing after reverse exchange");
@@ -251,12 +252,12 @@ void testLennardJones(MpiCpuPlatform& platform, int rank, int size) {
     }
 }
 
-void testSkin(MpiCpuPlatform& platform, int rank, int size) {
+void testSkin(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
     System system;
     makeBox(system, 2);
     addTerm(system, 1, 0);
     VerletIntegrator verlet(0.01);
-    Context mpi(system, verlet, platform);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
     platform.recordPairs(mpi, true);
     vector<Vec3> pos, vel;
     if (rank == 0) {
@@ -349,7 +350,7 @@ void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
     }
 }
 
-void testTables(MpiCpuPlatform& platform, int rank, int size) {
+void testTables(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
     System system;
     makeBox(system, 6);
     auto& force = addTerm(system, 1.0, 3);
@@ -362,7 +363,7 @@ void testTables(MpiCpuPlatform& platform, int rank, int size) {
         force.setParticleParameters(i, {i == 1 || i == 2 ? 1.6 : 0.4});
     force.addExclusion(4, 5);
     VerletIntegrator verlet(0.001), refVerlet(0.001);
-    Context mpi(system, verlet, platform);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
     platform.recordPairs(mpi, true);
     vector<Vec3> positions;
     unique_ptr<Context> reference;
@@ -383,9 +384,10 @@ void testTables(MpiCpuPlatform& platform, int rank, int size) {
         verifyPairs(platform, mpi, state, rank, size, 1<<3);
         if (rank == 0) {
             reference->setParameter("strength", strength);
-            compareState(state, reference->getState(fields), 1e-10);
-            near(state.getPotentialEnergy(), 2*strength*(5*0.25+7*0.5), 1e-12, "rectangular lookup");
-            near(state.getForces()[0][0], 12*strength, 1e-12, "table derivative");
+            double tol = kernel == "Scalar" ? 1e-12 : 1e-6;
+            compareState(state, reference->getState(fields), kernel == "Scalar" ? 1e-10 : tol);
+            near(state.getPotentialEnergy(), 2*strength*(5*0.25+7*0.5), tol, "rectangular lookup");
+            near(state.getForces()[0][0], 12*strength, tol, "table derivative");
         }
     }
     check(platform.getPairDiagnostics(mpi).builds == 1, "Global parameter update rebuilt the list");
@@ -400,12 +402,12 @@ void testTables(MpiCpuPlatform& platform, int rank, int size) {
     check(rejected, "Accepted an in-place table update");
     auto oldState = mpi.getState(State::Energy);
     VerletIntegrator newVerlet(0.001);
-    Context updated(system, newVerlet, platform);
+    Context updated(system, newVerlet, platform, {{"NonbondedKernel", kernel}});
     updated.setPositions(positions);
     auto newState = updated.getState(State::Energy);
     if (rank == 0) {
         near(oldState.getPotentialEnergy(), 2*1.25*(5*0.25+7*0.5), 1e-12, "original table snapshot");
-        near(newState.getPotentialEnergy(), 2*0.7*7*0.5, 1e-12, "updated table snapshot");
+        near(newState.getPotentialEnergy(), 2*0.7*7*0.5, kernel == "Scalar" ? 1e-12 : 1e-6, "updated table snapshot");
     }
 }
 
@@ -425,6 +427,7 @@ void testZeroAttraction(MpiCpuPlatform& platform, int rank, int size) {
         force.setParticleParameters(i, {1});
     VerletIntegrator verlet(0.001);
     Context mpi(system, verlet, platform);
+    check(platform.getPropertyValue(mpi, "NonbondedKernel") == "Scalar", "Default kernel must preserve double precision");
     platform.recordPairs(mpi, true);
     vector<Vec3> positions;
     if (rank == 0)
@@ -439,8 +442,51 @@ void testZeroAttraction(MpiCpuPlatform& platform, int rank, int size) {
     }
 }
 
+void testVectorCutoff(MpiCpuPlatform& platform, int rank, int size) {
+    System system;
+    makeBox(system, 4);
+    addTerm(system, 1.25, 1);
+    auto* term = new CustomNonbondedForce("2*r");
+    system.addForce(term);
+    term->setForceGroup(2);
+    term->setNonbondedMethod(CustomNonbondedForce::CutoffPeriodic);
+    term->setCutoffDistance(1);
+    term->addExclusion(0, 1);
+    for (int i = 0; i < 4; i++)
+        term->addParticle({});
+    VerletIntegrator verlet(0.001);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", "CpuVector"}});
+    platform.recordPairs(mpi, true);
+    vector<Vec3> positions;
+    // Both distances round to 1 in float. Only the inner pair should
+    // contribute, even in a one-lane tail with no particle parameters.
+    for (double distance : {1-1e-9, 1.0, 1+1e-9, 1-1e-9}) {
+        if (rank == 0)
+            positions = {{0, 0, 0}, {distance < 1 ? -0.2 : 2.0, 0, 0}, {0, 2, 0}, {distance, 2, 0}};
+        mpi.setPositions(positions);
+        // Rebuild the list with changed candidate indices while group 2
+        // is inactive. Its exclusion cache must catch up on the next call.
+        verifyPairs(platform, mpi, mpi.getState(fields, false, 2), rank, size, 2);
+        auto state = mpi.getState(fields, false, 4);
+        verifyPairs(platform, mpi, state, rank, size, 4);
+        if (rank == 0) {
+            near(state.getPotentialEnergy(), distance < 1 ? 2 : 0, 1e-7, "double cutoff");
+            near(state.getForces()[2][0], distance < 1 ? 2 : 0, 1e-7, "partial batch force");
+        }
+    }
+    mpi.setParameter("strength", numeric_limits<double>::max());
+    bool failed = false;
+    try {
+        mpi.getState(State::Forces);
+    }
+    catch (const OpenMMException& e) {
+        failed = string(e.what()).find("global parameters") != string::npos;
+    }
+    check(failed, "Accepted out-of-range vector parameter");
+}
+
 void testRejection(MpiCpuPlatform& platform, int rank, int size) {
-    auto reject = [&](auto change, const string& expected) {
+    auto reject = [&](auto change, const string& expected, const string& kernel = "Scalar") {
         System system;
         makeBox(system, 4);
         auto& term = addTerm(system, 1.1, 0);
@@ -448,7 +494,7 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
             change(system, term);
         VerletIntegrator verlet(0.001);
         try {
-            Context context(system, verlet, platform);
+            Context context(system, verlet, platform, {{"NonbondedKernel", kernel}});
         }
         catch (const OpenMMException& e) {
             check(string(e.what()).find(expected) != string::npos, e.what());
@@ -462,6 +508,10 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
     reject([](auto&, auto& f) { f.setCutoffDistance(2.1); }, "cutoff");
     reject([](auto&, auto& f) { f.addExclusion(1, 2); f.addExclusion(2, 1); }, "duplicate");
     reject([](auto&, auto& f) { f.setParticleParameters(2, {}); }, "parameter count");
+    reject([](auto&, auto& f) { f.setParticleParameters(2, {1e50}); }, "CpuVector range", "CpuVector");
+    reject([](auto&, auto& f) {
+        f.addTabulatedFunction("a", new Discrete2DFunction(1, 1, {1e50}));
+    }, "CpuVector range", "CpuVector");
     reject([](auto&, auto& f) { f.addTabulatedFunction("a", new Discrete1DFunction({1, 2})); }, "Discrete2D");
     reject([](auto&, auto& f) { f.addTabulatedFunction("", new Discrete2DFunction(1, 1, {1})); }, "Empty");
     reject([](auto&, auto& f) {
@@ -509,10 +559,13 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
 
 void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
     testRejection(platform, rank, size);
-    testTables(platform, rank, size);
+    testVectorCutoff(platform, rank, size);
     testZeroAttraction(platform, rank, size);
-    testCells(platform, rank, size);
-    testLennardJones(platform, rank, size);
-    testSkin(platform, rank, size);
+    for (string kernel : {"Scalar", "CpuVector"}) {
+        testTables(platform, rank, size, kernel);
+        testCells(platform, rank, size, kernel);
+        testLennardJones(platform, rank, size, kernel);
+        testSkin(platform, rank, size, kernel);
+    }
     testLocalHalo(platform, rank, size);
 }
