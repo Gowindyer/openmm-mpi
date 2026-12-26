@@ -15,6 +15,7 @@ using namespace OpenMM;
 using namespace std;
 
 void testMpiPairs(MpiCpuPlatform& platform, int rank, int size);
+void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& directory);
 
 namespace {
 int rankId, ranks;
@@ -205,15 +206,19 @@ int main(int argc, char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD, &rankId);
     MPI_Comm_size(MPI_COMM_WORLD, &ranks);
     try {
-        require(argc == 3, "Expected CPU and MpiCpu plugin paths");
+        require(argc == 3 || argc == 4, "Expected CPU and MpiCpu plugin paths and an optional POPC directory");
         Platform::loadPluginLibrary(argv[1]);
         Platform::loadPluginLibrary(argv[2]);
         auto& platform = dynamic_cast<MpiCpuPlatform&>(Platform::getPlatformByName("MpiCpu"));
-        testPreflight(platform);
-        testTrajectory(platform);
-        testMemory(platform, 1024);
-        testMemory(platform, 65536);
-        testMpiPairs(platform, rankId, ranks);
+        if (argc == 4)
+            testMpiPopc(platform, rankId, ranks, argv[3]);
+        else {
+            testPreflight(platform);
+            testTrajectory(platform);
+            testMemory(platform, 1024);
+            testMemory(platform, 65536);
+            testMpiPairs(platform, rankId, ranks);
+        }
         if (rankId == 0)
             cout << "MpiCpu tests passed" << endl;
     }

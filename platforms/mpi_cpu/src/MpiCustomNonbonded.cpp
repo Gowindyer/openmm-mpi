@@ -1,5 +1,6 @@
 #include "MpiCustomNonbonded.h"
 #include "MpiNeighborList.h"
+#include "ReferenceTabulatedFunction.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/CompiledExpressionSet.h"
 #include "openmm/internal/ContextImpl.h"
@@ -10,6 +11,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <unordered_set>
 
 using namespace OpenMM;
@@ -33,6 +36,44 @@ struct ForceFingerprint {
     }
 };
 
+// Preflight and kernel initialization must resolve custom function names
+// identically. Lepton clones the wrappers, which share the Reference
+// adapter's snapshot of the values for the lifetime of the expression.
+Lepton::ParsedExpression parseEnergy(const CustomNonbondedForce& force, ForceFingerprint* fingerprint = nullptr) {
+    map<string, Lepton::CustomFunction*> functions;
+    vector<unique_ptr<Lepton::CustomFunction>> adapters;
+    adapters.reserve(force.getNumTabulatedFunctions());
+    if (fingerprint)
+        fingerprint->add(force.getNumTabulatedFunctions());
+    for (int i = 0; i < force.getNumTabulatedFunctions(); i++) {
+        const string& name = force.getTabulatedFunctionName(i);
+        const auto& table = force.getTabulatedFunction(i);
+        if (name.empty() || functions.count(name))
+            throw OpenMMException("Empty or duplicate tabulated function name: "+name);
+        if (typeid(table) != typeid(Discrete2DFunction))
+            throw OpenMMException("MpiCpu supports only Discrete2DFunction tables: "+name);
+        if (fingerprint) {
+            int nx, ny;
+            vector<double> values;
+            static_cast<const Discrete2DFunction&>(table).getFunctionParameters(nx, ny, values);
+            if (nx <= 0 || ny <= 0 || nx > numeric_limits<int>::max()/ny || values.size() != size_t(nx)*ny)
+                throw OpenMMException("Invalid Discrete2DFunction dimensions: "+name);
+            fingerprint->add(name);
+            fingerprint->add(string("Discrete2DFunction"));
+            fingerprint->add(nx);
+            fingerprint->add(ny);
+            for (double value : values) {
+                if (!isfinite(value))
+                    throw OpenMMException("Nonfinite Discrete2DFunction value: "+name);
+                fingerprint->add(value);
+            }
+        }
+        adapters.emplace_back(createReferenceTabulatedFunction(table));
+        functions.emplace(name, adapters.back().get());
+    }
+    return Lepton::Parser::parse(force.getEnergyFunction(), functions).optimize();
+}
+
 void checkVariables(const Lepton::ExpressionTreeNode& node, const set<string>& variables) {
     const auto& op = node.getOperation();
     if (op.getId() == Lepton::Operation::VARIABLE && !variables.count(op.getName()))
@@ -49,7 +90,7 @@ public:
             if (&system.getForce(index) == &force)
                 break;
         cutoff = force.getCutoffDistance();
-        auto parsed = Lepton::Parser::parse(force.getEnergyFunction()).optimize();
+        auto parsed = parseEnergy(force);
         energy = parsed.createCompiledExpression();
         derivative = parsed.differentiate("r").createCompiledExpression();
         expressions.registerExpression(energy);
@@ -112,7 +153,7 @@ public:
         return 0; // One energy reduction over all selected terms in finishComputation.
     }
     void copyParametersToContext(ContextImpl&, const CustomNonbondedForce&, int, int) override {
-        throw OpenMMException("MpiCpu requires a new Context for per-particle parameter changes");
+        throw OpenMMException("MpiCpu requires a new Context for per-particle parameter or table changes");
     }
 private:
     int index, distanceIndex;
@@ -142,9 +183,9 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
         if (force.getNonbondedMethod() != CustomNonbondedForce::CutoffPeriodic ||
                 force.getUseSwitchingFunction() || force.getUseLongRangeCorrection() ||
                 force.getNumInteractionGroups() || force.getNumComputedValues() ||
-                force.getNumTabulatedFunctions() || force.getNumEnergyParameterDerivatives())
+                force.getNumEnergyParameterDerivatives())
             throw OpenMMException("MpiCpu requires CutoffPeriodic CustomNonbondedForce without switching, long-range "
-                                  "correction, interaction groups, computed values, tables or parameter derivatives");
+                                  "correction, interaction groups, computed values or parameter derivatives");
         double cutoff = force.getCutoffDistance();
         if (!isfinite(cutoff) || cutoff <= 0 || cutoff*cutoff == 0 || !isfinite(1.44*cutoff*cutoff) ||
                 cutoff > 0.5*min({box[0][0], box[1][1], box[2][2]}))
@@ -172,7 +213,7 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
                 throw OpenMMException("Conflicting per-particle parameter "+name);
             fingerprint.add(name);
         }
-        auto parsed = Lepton::Parser::parse(force.getEnergyFunction()).optimize();
+        auto parsed = parseEnergy(force, &fingerprint);
         checkVariables(parsed.getRootNode(), variables);
         parsed.differentiate("r").optimize();
         vector<double> values;
