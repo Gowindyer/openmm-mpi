@@ -18,19 +18,19 @@ public:
     void returnForces(MpiCpuData& data);
 
 private:
-    struct Bond {
-        int force, index, a, b, next;
-        double length, k;
+    struct Interaction {
+        int force, index, a, b, c, next; // c = -1 for a bond
+        double equilibrium, k;
     };
     struct Task {
-        int bond, a, b;
+        int interaction, a, b, c;
     };
     void buildRoutes(MpiCpuData& data);
 
-    // Replicated integer directory and immutable topology, indexed by the
-    // lower global ID. Only tasks and coordinate/force buffers are local.
-    std::vector<int> owners, firstBond;
-    std::vector<Bond> bonds;
+    // Anchor on the lower bond ID or the center of an angle. Only tasks
+    // and coordinate/force buffers are local.
+    std::vector<int> owners, firstInteraction;
+    std::vector<Interaction> interactions;
     std::vector<std::vector<Task>> tasks;
     bool dirty = true;
     std::vector<int> sendCounts, recvCounts, sendOffsets, recvOffsets, sendIndices;
@@ -38,6 +38,7 @@ private:
 };
 
 KernelImpl* createMpiHarmonicBondKernel(const Platform& platform);
+KernelImpl* createMpiHarmonicAngleKernel(const Platform& platform);
 
 } // namespace OpenMM
 

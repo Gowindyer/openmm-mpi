@@ -1,7 +1,7 @@
 #include "MpiTestUtils.h"
 #include "openmm/CustomNonbondedForce.h"
-#include "openmm/HarmonicAngleForce.h"
 #include "openmm/OpenMMException.h"
+#include "openmm/PeriodicTorsionForce.h"
 #include "openmm/System.h"
 #include "openmm/VerletIntegrator.h"
 #include <algorithm>
@@ -456,7 +456,7 @@ void testRejection(MpiCpuPlatform& platform, int rank, int size) {
         }
         throw runtime_error("Expected collective rejection of "+expected);
     };
-    reject([](auto& s, auto&) { s.addForce(new HarmonicAngleForce()); }, "Unsupported Force");
+    reject([](auto& s, auto&) { s.addForce(new PeriodicTorsionForce()); }, "Unsupported Force");
     reject([](auto&, auto& f) { f.setEnergyFunction("r+missing"); }, "Unknown");
     reject([](auto&, auto& f) { f.addInteractionGroup({0}, {1}); }, "interaction groups");
     reject([](auto&, auto& f) { f.setCutoffDistance(2.1); }, "cutoff");

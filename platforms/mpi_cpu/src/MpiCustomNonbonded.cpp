@@ -1,6 +1,7 @@
 #include "MpiCustomNonbonded.h"
 #include "MpiNeighborList.h"
 #include "ReferenceTabulatedFunction.h"
+#include "openmm/HarmonicAngleForce.h"
 #include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/CompiledExpressionSet.h"
@@ -175,16 +176,19 @@ KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform) {
 array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const Vec3* box) {
     ForceFingerprint fingerprint;
     fingerprint.add(system.getNumForces());
-    int bondCount = 0;
+    int topologyCount = 0;
+    auto countEntries = [&](int count) {
+        if (count > numeric_limits<int>::max()-topologyCount)
+            throw OpenMMException("MpiCpu bonded interaction count exceeds the topology index limit");
+        topologyCount += count;
+    };
     map<string, double> defaults;
     for (int f = 0; f < system.getNumForces(); f++) {
         const Force& base = system.getForce(f);
         fingerprint.add(base.getForceGroup());
         if (typeid(base) == typeid(HarmonicBondForce)) {
             const auto& force = static_cast<const HarmonicBondForce&>(base);
-            if (force.getNumBonds() > numeric_limits<int>::max()-bondCount)
-                throw OpenMMException("MpiCpu bond count exceeds the topology index limit");
-            bondCount += force.getNumBonds();
+            countEntries(force.getNumBonds());
             fingerprint.add(string("HarmonicBondForce"));
             fingerprint.add(force.usesPeriodicBoundaryConditions());
             fingerprint.add(force.getNumBonds());
@@ -199,6 +203,29 @@ array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const V
                 fingerprint.add(a);
                 fingerprint.add(b);
                 fingerprint.add(length);
+                fingerprint.add(k);
+            }
+            continue;
+        }
+        if (typeid(base) == typeid(HarmonicAngleForce)) {
+            const auto& force = static_cast<const HarmonicAngleForce&>(base);
+            countEntries(force.getNumAngles());
+            fingerprint.add(string("HarmonicAngleForce"));
+            fingerprint.add(force.usesPeriodicBoundaryConditions());
+            fingerprint.add(force.getNumAngles());
+            for (int i = 0; i < force.getNumAngles(); i++) {
+                int a, b, c;
+                double angle, k;
+                force.getAngleParameters(i, a, b, c, angle, k);
+                if (min({a, b, c}) < 0 || max({a, b, c}) >= system.getNumParticles())
+                    throw OpenMMException("Invalid HarmonicAngleForce particle index");
+                // Match the allowance for rounded pi in HarmonicAngleForceImpl.
+                if (!isfinite(angle) || angle < 0 || angle > M_PI*1.000001 || !isfinite(k))
+                    throw OpenMMException("Invalid HarmonicAngleForce parameters");
+                fingerprint.add(a);
+                fingerprint.add(b);
+                fingerprint.add(c);
+                fingerprint.add(angle);
                 fingerprint.add(k);
             }
             continue;

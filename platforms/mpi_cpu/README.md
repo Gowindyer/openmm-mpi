@@ -2,7 +2,7 @@
 
 `MpiCpu` advances one OpenMM trajectory across the ranks of
 `MPI_COMM_WORLD`. This opt-in C++ prototype uses double precision, fixed
-x slabs, harmonic bonds and a local periodic neighbor list for a subset
+x slabs, harmonic bonds and angles, and a local periodic neighbor list for a subset
 of `CustomNonbondedForce`.
 
 ## Build and run
@@ -33,15 +33,18 @@ Use the same step counts, state flags, box, time and step counter everywhere.
 A missing participant or mismatched collective call order can hang the job.
 
 Every rank constructs the same `System` and a separate `VerletIntegrator`.
-Compatibility version 4 accepts positive finite masses, a fixed orthorhombic
+Compatibility version 5 accepts positive finite masses, a fixed orthorhombic
 box and a positive finite step size. Validation precedes OpenMM's local
 constructor checks. Ranks agree on errors, compare particle counts, masses,
 box and integrator settings and check a fingerprint of the force definitions.
 
-Use `HarmonicBondForce` on its own or together with `CustomNonbondedForce`.
-Each harmonic force has its own periodic flag and force group. Nonperiodic
-bonds use unwrapped coordinates. Periodic bonds use the minimum image in
-the fixed orthorhombic box. Changing bond parameters requires a new Context.
+Use `HarmonicBondForce` and `HarmonicAngleForce` separately, together or
+with `CustomNonbondedForce`. Each harmonic force has its own periodic flag
+and force group. Nonperiodic interactions use unwrapped coordinates.
+Periodic interactions use the minimum image of each bond or angle arm.
+Preflight checks ordered particle IDs, equilibrium values, force constants,
+periodicity and group assignments across ranks. Changes to harmonic
+parameters require a new Context.
 
 Use zero or more `CustomNonbondedForce` instances with `CutoffPeriodic` and
 positive cutoffs no larger than half the shortest box edge. The kernel uses
@@ -104,24 +107,32 @@ global ID, position and velocity. An all-to-all count exchange followed by
 
 ## Bonded communication
 
-The owner of the lower global particle ID computes a bond. Each entry
+The owner of the lower global particle ID computes a bond. For an angle
+`(a, b, c)`, the owner of the center `b` computes the interaction once,
+even if `a` and `c` belong to two different remote ranks. Each entry
 retains its force index, topology index and original endpoint order.
-This preserves repeated bonds and the Reference convention at a periodic
-half-box tie. A bond can span arbitrary slabs, including endpoints
-outside the cutoff halo. Bonded-only systems need no neighbor list.
+This preserves repeated interactions and the Reference convention at
+a periodic half-box tie. Endpoints can lie outside the cutoff halo.
+Bonded-only systems need no neighbor list.
 
-When bonds are present, each rank stores a static bond snapshot, an
-index by lower ID and one integer owner per particle. Following migration
+The angle kernel uses the Reference convention for nearly collinear arms,
+bounding the cross product norm in the force denominator below by
+`1e-6` nm². A zero-length arm triggers a collective error before integration.
+
+For systems with harmonic forces, each rank stores a static topology
+indexed by the particle responsible for each interaction, plus one integer
+owner per particle. Following migration
 each rank contributes its arrival count to an `MPI_Allgather`. If any
 particle moved, an `MPI_Allgatherv` distributes just the arriving global
 IDs, grouped by new owner. Every rank invalidates its routes, including
 ranks that neither sent nor received a particle. Directory storage is
-O(N) per rank and topology storage is O(number of bonds). These replicated
+O(N) per rank and topology storage is O(bonds + angles). These replicated
 costs and collective exchanges limit scaling.
 
-At the next selected bond evaluation, ranks rebuild local tasks and
-request each remote ID once across all harmonic forces. Every subsequent
-bond evaluation refreshes coordinates. When forces are needed, the
+At the next selected bonded evaluation, ranks rebuild local tasks and
+request each remote ID once across all bonds and angles. Selecting any
+harmonic group refreshes this entire shared set of coordinates, while
+only selected interactions contribute. When forces are needed, the
 reverse exchange sums contributions for each requested endpoint and
 adds them to the owning rank's force buffer. The two exchange paths are
 independent. A particle needed by both paths can be sent twice. Selecting
@@ -172,7 +183,8 @@ The interacting tests run with 1, 2, 3 and 4 ranks.
 | --- | --- |
 | 2 moving particles | A buffered pair enters the cutoff without a rebuild, half-skin invalidation, empty ranks and collective failure on singular forces |
 | 2 bonded particles | A stationary owner follows a partner migrating between remote ranks, including runs with more ranks than particles |
-| 4 particles with harmonic bonds | Bonded-only and mixed 12-step trajectories, periodic and unwrapped bonds, repeated terms, a long bond beyond the halo, group masks, migration and coincident endpoints |
+| 3 particles with harmonic angles | Two remote ends, moving center, repeated and reversed entries, periodic and unwrapped arms, half-box ties, collinear and singular cases, inconsistent rank inputs |
+| 4 particles with harmonic bonds | Bond-only and mixed 12-step trajectories, a remote endpoint shared with angles beyond the halo, group masks, migration and coincident bond endpoints |
 | 8 particles with Lennard-Jones interactions | Reverse force exchange before periodic migration, a cross-rank exclusion, global parameter changes and 12 steps against Reference and CPU |
 | Discrete tables | Rectangular and multiple lookups, reversed types, a zero attraction coefficient with nonzero repulsion, table snapshots and inconsistent rank inputs |
 | 256 particles with two terms | Exhaustive multiset of force index and ordered global IDs, different cutoffs and exclusions, force groups, periodic corners and thin slabs |
@@ -185,7 +197,7 @@ reports total ghost copies divided by total owned particles and maximum
 pair work divided by mean pair work. These metrics describe communication
 volume and work distribution. They do not measure multi-node speedup.
 
-### Optional openMICRON POPC snapshots
+### Optional openMICRON iSoLF POPC validation
 
 The default suite is self-contained. To exercise the experimental platform
 against saved Reference data, use a local openMICRON checkout at
@@ -201,22 +213,38 @@ ctest --test-dir build-mpi -V --no-tests=error -R '^TestMpiPopc_[1234]$'
 ```
 
 The exporter checks all three input file hashes. Rerun it to generate
-`bonded_frames.txt` if you previously exported only nonbonded data.
-Each rank reads the XML. Only rank 0 reads the coordinates and saved
-results. The test first verifies that the full system is rejected for
-its unsupported angle force. It then removes only the angle term in the
-test driver, retaining 512 periodic harmonic bonds in group 1 and the
-nonbonded force in group 3 with its 4 × 4 table and 896 exclusions.
-This projection is for static validation only.
+`full_frames.txt` if you used an earlier version. Each rank loads the
+unchanged XML for the fixed 6.68 × 6.68 × 20 nm box with 640 beads.
+Only rank 0 reads the coordinates and saved results. The system has
+512 periodic bonds in group 1, 384 periodic angles in group 2 and a
+custom nonbonded force with a 4 × 4 table and 896 exclusions in group 3.
+The fixture has no barostat or center-of-mass motion remover.
 
-For each of three frames, four rank counts and three cell scales, the
-test checks bonds alone, nonbonded interactions alone and their sum.
-The 108 comparisons check local bond indices and ownership, distinct
-remote endpoints, the nonbonded pair multiset, potential energy and
-each force component. The log records masks 2, 8 and 10 respectively.
-`ownerBytes` counts the per-rank owner array. `ownerUpdates` counts
-cumulative ID updates per rank including the initial redistribution.
-Absolute error limits against the corresponding saved Reference terms are
-1e-6 kJ/mol for energy and 1e-5 kJ/(mol nm) for force. It also checks
-the current Reference build and reports one-thread CPU errors separately.
+Three frames, four rank counts, three cell scales and seven nonempty
+group selections give 252 static cases. Masks 2, 4 and 8 isolate each
+term. Masks 6, 10 and 12 use sums of two saved terms. Mask 14 uses the
+saved full-system energy and forces directly. The test checks each local
+bond and angle index, ownership, the set size of distinct remote endpoints
+and the global nonbonded pair multiset. Absolute error limits against the
+saved Reference data are 1e-6 kJ/mol for potential energy and 1e-5 kJ/(mol nm)
+per force component. The test checks this build's Reference platform and
+reports one-thread CPU errors separately. In the log, `bondGhosts` counts
+the shared bonded endpoints across ranks, `ownerBytes` measures the owner
+array per rank and `ownerUpdates` includes initial redistribution.
+
+At the default cell scale, a separate run starts from the input frame with
+x velocities of −0.75 and 0.25 nm/ps on beads 152 and 603 respectively
+(zero-based IDs). All other velocities start at zero. The test verifies
+that an angle center changes owners in each multi-rank run. It compares
+the initial state and every step of a 12-step Verlet trajectory at 1 fs
+against independent Reference and one-thread CPU trajectories.
+
+| Maximum absolute error allowed | Reference | CPU |
+| --- | ---: | ---: |
+| Potential energy (kJ/mol) | 1e-8 | 5e-3 |
+| Kinetic energy (kJ/mol) | 1e-9 | 1e-4 |
+| Force component (kJ/(mol nm)) | 1e-8 | 5e-3 |
+| Position component (nm) | 1e-10 | 1e-8 |
+| Velocity component (nm/ps) | 1e-9 | 1e-6 |
+
 Clear the optional test directory with `-DOPENMM_MPI_CPU_POPC_FIXTURE=`.

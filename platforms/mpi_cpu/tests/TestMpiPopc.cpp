@@ -2,7 +2,6 @@
 #include "openmm/CustomNonbondedForce.h"
 #include "openmm/HarmonicAngleForce.h"
 #include "openmm/HarmonicBondForce.h"
-#include "openmm/OpenMMException.h"
 #include "openmm/System.h"
 #include "openmm/TabulatedFunction.h"
 #include "openmm/VerletIntegrator.h"
@@ -11,6 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 
@@ -19,7 +19,7 @@ using namespace std;
 
 namespace {
 constexpr int countBeads = 640;
-constexpr int masks[] = {1<<1, 1<<3, (1<<1) | (1<<3)};
+constexpr int masks[] = {2, 4, 6, 8, 10, 12, 14}; // All nonempty selections of groups 1-3.
 constexpr int both = State::Energy | State::Forces;
 
 // Do not let a root-only I/O or comparison failure strand another rank
@@ -47,31 +47,33 @@ struct Result {
 struct Snapshot {
     string label;
     vector<Vec3> positions;
-    Result expected[3]; // Harmonic bonds, nonbonded term and their sum.
+    map<int, Result> expected;
 };
+
+double error(double a, double b) {
+    if (!isfinite(a-b))
+        throw runtime_error("Nonfinite POPC result");
+    return abs(a-b);
+}
+
+double maxError(const vector<Vec3>& a, const vector<Vec3>& b) {
+    if (a.size() != countBeads || b.size() != countBeads)
+        throw runtime_error("Incomplete POPC state");
+    double result = 0;
+    for (int i = 0; i < countBeads; i++)
+        for (int k = 0; k < 3; k++)
+            result = max(result, error(a[i][k], b[i][k]));
+    return result;
+}
 
 struct Errors {
     double energy = 0, force = 0;
 
     void compare(const State& state, const Result& snapshot) {
-        if (state.getDataTypes() & State::Energy) {
-            double delta = abs(state.getPotentialEnergy()-snapshot.energy);
-            if (!isfinite(delta))
-                throw runtime_error("Nonfinite POPC energy error");
-            energy = max(energy, delta);
-        }
-        if (state.getDataTypes() & State::Forces) {
-            const auto& actual = state.getForces();
-            if (actual.size() != countBeads)
-                throw runtime_error("Incomplete POPC forces");
-            for (int i = 0; i < countBeads; i++)
-                for (int k = 0; k < 3; k++) {
-                    double delta = abs(actual[i][k]-snapshot.forces[i][k]);
-                    if (!isfinite(delta))
-                        throw runtime_error("Nonfinite POPC force error");
-                    force = max(force, delta);
-                }
-        }
+        if (state.getDataTypes() & State::Energy)
+            energy = max(energy, error(state.getPotentialEnergy(), snapshot.energy));
+        if (state.getDataTypes() & State::Forces)
+            force = max(force, maxError(state.getForces(), snapshot.forces));
     }
 
     void check(const string& label) const {
@@ -80,6 +82,95 @@ struct Errors {
                                 ", max force component "+to_string(force)+")");
     }
 };
+
+struct TrajectoryErrors {
+    double energy = 0, kinetic = 0, force = 0, position = 0, velocity = 0;
+
+    void compare(const State& state, const State& other) {
+        if (state.getStepCount() != other.getStepCount() || error(state.getTime(), other.getTime()) > 1e-14)
+            throw runtime_error("POPC trajectory time or step count mismatch");
+        energy = max(energy, error(state.getPotentialEnergy(), other.getPotentialEnergy()));
+        kinetic = max(kinetic, error(state.getKineticEnergy(), other.getKineticEnergy()));
+        force = max(force, maxError(state.getForces(), other.getForces()));
+        position = max(position, maxError(state.getPositions(), other.getPositions()));
+        velocity = max(velocity, maxError(state.getVelocities(), other.getVelocities()));
+    }
+};
+
+void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system, const Snapshot& input) {
+    constexpr int steps = 12;
+    constexpr int fields = both | State::Positions | State::Velocities;
+    VerletIntegrator verlet(0.001), refVerlet(0.001), cpuVerlet(0.001);
+    Context mpi(system, verlet, platform);
+    platform.recordPairs(mpi, true);
+    vector<Vec3> velocities;
+    unique_ptr<Context> reference, cpu;
+    checkTogether([&] {
+        if (rank != 0)
+            return;
+        if (input.label != "input")
+            throw runtime_error("Unexpected initial POPC frame");
+        // Drive angle centers through the half-box and one-third-box
+        // slab boundaries without moving any bead in the input snapshot.
+        velocities.resize(countBeads);
+        velocities[152][0] = -0.75;
+        velocities[603][0] = 0.25;
+        reference.reset(new Context(system, refVerlet, Platform::getPlatformByName("Reference")));
+        cpu.reset(new Context(system, cpuVerlet, Platform::getPlatformByName("CPU"), {{"Threads", "1"}}));
+        for (auto* context : {reference.get(), cpu.get()}) {
+            context->setPositions(input.positions);
+            context->setVelocities(velocities);
+        }
+    });
+    mpi.setPositions(input.positions);
+    mpi.setVelocities(velocities);
+    const auto& stats = platform.getPairDiagnostics(mpi);
+    size_t initialUpdates = stats.bondOwnerUpdates;
+    // The same initial velocities are used at every rank count.
+    int center = size == 3 ? 603 : 152;
+    auto ownsCenter = [&] {
+        auto ids = platform.getOwnedIds(mpi);
+        return find(ids.begin(), ids.end(), center) != ids.end();
+    };
+    bool initialOwner = ownsCenter();
+    TrajectoryErrors refErrors, cpuErrors;
+    for (int step = 0; step <= steps; step++) {
+        if (step > 0)
+            verlet.step(1);
+        auto state = mpi.getState(fields);
+        verifyBonded(platform, mpi, -1);
+        verifyPairs(platform, mpi, state, rank, size, -1);
+        checkTogether([&] {
+            if (rank != 0)
+                return;
+            if (step > 0) {
+                refVerlet.step(1);
+                cpuVerlet.step(1);
+            }
+            refErrors.compare(state, reference->getState(fields));
+            cpuErrors.compare(state, cpu->getState(fields));
+        });
+    }
+    size_t migrations = stats.bondOwnerUpdates-initialUpdates;
+    checkTogether([&] {
+        if (size > 1 && (migrations == 0 || stats.bondBuilds < 2 || (initialOwner && ownsCenter())))
+            throw runtime_error("Expected POPC angle center migration and bonded route rebuild");
+        if (rank != 0)
+            return;
+        auto report = [&](const string& name, const TrajectoryErrors& result, const TrajectoryErrors& limit) {
+            cout << "POPC trajectory ranks=" << size << " steps=" << steps << " migrations=" << migrations
+                 << " bondBuilds=" << stats.bondBuilds << " against=" << name << " energyError=" << result.energy
+                 << " kineticError=" << result.kinetic << " forceError=" << result.force
+                 << " positionError=" << result.position << " velocityError=" << result.velocity << endl;
+            if (result.energy > limit.energy || result.kinetic > limit.kinetic || result.force > limit.force ||
+                    result.position > limit.position || result.velocity > limit.velocity)
+                throw runtime_error("POPC trajectory differs from "+name);
+        };
+        // Absolute limits for potential, kinetic, force, position and velocity.
+        report("Reference", refErrors, {1e-8, 1e-9, 1e-8, 1e-10, 1e-9});
+        report("CPU", cpuErrors, {5e-3, 1e-4, 5e-3, 1e-8, 1e-6});
+    });
+}
 }
 
 void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& directory) {
@@ -97,6 +188,9 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
         const auto& bonds = dynamic_cast<const HarmonicBondForce&>(system->getForce(0));
         if (bonds.getNumBonds() != 512 || bonds.getForceGroup() != 1 || !bonds.usesPeriodicBoundaryConditions())
             throw runtime_error("Unexpected POPC harmonic bonds");
+        const auto& angles = dynamic_cast<const HarmonicAngleForce&>(system->getForce(1));
+        if (angles.getNumAngles() != 384 || angles.getForceGroup() != 2 || !angles.usesPeriodicBoundaryConditions())
+            throw runtime_error("Unexpected POPC harmonic angles");
         const auto& term = dynamic_cast<const CustomNonbondedForce&>(system->getForce(2));
         if (term.getForceGroup() != 3 || term.getNumExclusions() != 896 || term.getNumTabulatedFunctions() != 1)
             throw runtime_error("Unexpected POPC nonbonded term");
@@ -105,43 +199,31 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
             vector<double> values;
             dynamic_cast<const Discrete2DFunction&>(term.getTabulatedFunction(0)).getFunctionParameters(nx, ny, values);
             cout << "POPC table=" << nx << "x" << ny << " tableValueBytes=" << values.size()*sizeof(double) << endl;
-            ifstream input(directory+"/bonded_frames.txt");
+            if (nx != 4 || ny != 4)
+                throw runtime_error("Unexpected POPC table size");
+            ifstream input(directory+"/full_frames.txt");
             if (!input)
-                throw runtime_error("Cannot read bonded_frames.txt. Rerun prepare_popc.py");
+                throw runtime_error("Cannot read full_frames.txt. Rerun prepare_popc.py");
             input.exceptions(ios::badbit | ios::failbit);
             for (auto& frame : frames) {
-                auto& expected = frame.expected;
-                input >> frame.label >> expected[0].energy >> expected[1].energy;
-                expected[2].energy = expected[0].energy+expected[1].energy;
+                input >> frame.label;
                 frame.positions.resize(countBeads);
-                for (auto& result : expected)
-                    result.forces.resize(countBeads);
-                for (int i = 0; i < countBeads; i++) {
-                    auto& x = frame.positions[i];
+                for (auto& x : frame.positions)
                     input >> x[0] >> x[1] >> x[2];
-                    for (int j = 0; j < 2; j++) {
-                        auto& f = expected[j].forces[i];
+                for (int mask : masks) {
+                    int savedMask;
+                    auto& result = frame.expected[mask];
+                    input >> savedMask >> result.energy;
+                    if (mask != savedMask)
+                        throw runtime_error("Unexpected POPC force selection");
+                    result.forces.resize(countBeads);
+                    for (auto& f : result.forces)
                         input >> f[0] >> f[1] >> f[2];
-                    }
-                    expected[2].forces[i] = expected[0].forces[i]+expected[1].forces[i];
                 }
             }
         }
     });
 
-    // The angle term is still unsupported. Remove only that term for
-    // the static projection after rejecting the unmodified model.
-    bool rejected = false;
-    try {
-        VerletIntegrator verlet(0.001);
-        Context full(*system, verlet, platform);
-    }
-    catch (const OpenMMException& e) {
-        rejected = string(e.what()).find("HarmonicAngleForce") != string::npos;
-    }
-    if (!rejected)
-        throw runtime_error("Expected rejection of the full bonded POPC system");
-    system->removeForce(1);
     checkTogether([&] {
         if (rank != 0)
             return;
@@ -154,8 +236,8 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
             Errors errors;
             for (const auto& frame : frames) {
                 context.setPositions(frame.positions);
-                for (int j = 0; j < 3; j++)
-                    errors.compare(context.getState(both, false, masks[j]), frame.expected[j]);
+                for (int mask : masks)
+                    errors.compare(context.getState(both, false, mask), frame.expected.at(mask));
             }
             cout << "POPC " << name << " maxEnergyError=" << errors.energy << " maxForceError=" << errors.force << endl;
             if (name == "Reference")
@@ -171,27 +253,28 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
         for (const auto& frame : frames) {
             context.setPositions(frame.positions);
             builds++;
-            for (int j = 0; j < 3; j++) {
-                int mask = masks[j];
+            for (int mask : masks) {
+                bool nonbonded = mask & (1<<3);
+                bool bonded = mask & ((1<<1) | (1<<2));
                 auto state = context.getState(both | State::Positions, false, mask);
                 verifyPairs(platform, context, state, rank, size, mask);
-                verifyBonds(platform, context, mask);
+                verifyBonded(platform, context, mask);
                 auto energy = context.getState(State::Energy, false, mask);
                 auto forces = context.getState(State::Forces, false, mask);
                 const auto& stats = platform.getPairDiagnostics(context);
-                int totals[] = {j == 0 ? 0 : int(stats.candidates), int(stats.evaluated.size()), j == 0 ? 0 : stats.ghosts,
-                                int(stats.evaluatedBonds.size()), j == 1 ? 0 : stats.bondGhosts};
-                MPI_Allreduce(MPI_IN_PLACE, totals, 5, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                int totals[] = {nonbonded ? int(stats.candidates) : 0, int(stats.evaluated.size()), nonbonded ? stats.ghosts : 0,
+                                int(stats.evaluatedBonds.size()), int(stats.evaluatedAngles.size()), bonded ? stats.bondGhosts : 0};
+                MPI_Allreduce(MPI_IN_PLACE, totals, 6, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
                 checkTogether([&] {
-                    if (stats.builds != (j == 0 ? builds-1 : builds))
+                    if (stats.builds != (nonbonded ? builds : builds-1))
                         throw runtime_error("Unexpected POPC neighbor list rebuild");
                     if (rank != 0)
                         return;
                     Errors errors;
                     for (const State* result : {&state, &energy, &forces})
-                        errors.compare(*result, frame.expected[j]);
+                        errors.compare(*result, frame.expected.at(mask));
                     cout << "POPC " << frame.label << " ranks=" << size << " cellScale=" << scale
-                         << " mask=" << mask << " bonds=" << totals[3] << " bondGhosts=" << totals[4]
+                         << " mask=" << mask << " bonds=" << totals[3] << " angles=" << totals[4] << " bondGhosts=" << totals[5]
                          << " candidates=" << totals[0] << " pairs=" << totals[1] << " ghosts=" << totals[2]
                          << " builds=" << stats.builds << " bondBuilds=" << stats.bondBuilds
                          << " ownerBytes=" << stats.bondOwnerBytes << " ownerUpdates=" << stats.bondOwnerUpdates
@@ -201,4 +284,5 @@ void testMpiPopc(MpiCpuPlatform& platform, int rank, int size, const string& dir
             }
         }
     }
+    testTrajectory(platform, rank, size, *system, frames.front());
 }

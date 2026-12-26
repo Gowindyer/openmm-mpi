@@ -18,9 +18,8 @@ struct MpiPairDiagnostics {
     size_t candidates = 0;
     // Force index, lower global ID, higher global ID. Only collected on request.
     std::vector<std::array<int, 3>> evaluated;
-    // A topology entry is identified by force index and bond index. Even
-    // bonds with identical endpoints are distinct interactions.
-    std::vector<std::array<int, 2>> evaluatedBonds;
+    // Force index and topology index distinguish repeated bonds and angles.
+    std::vector<std::array<int, 2>> evaluatedBonds, evaluatedAngles;
     int bondGhosts = 0, bondBuilds = 0;
     size_t bondOwnerBytes = 0, bondOwnerUpdates = 0;
 };
@@ -76,7 +75,7 @@ struct MpiCpuData {
     std::vector<Vec3> forces;
     std::unique_ptr<MpiNeighborList> neighbors;
     std::unique_ptr<MpiBonded> bonded;
-    unsigned int neighborGroups = 0, bondGroups = 0;
+    unsigned int neighborGroups = 0, bondedGroups = 0;
     std::string cellScale;
     MpiPairDiagnostics diagnostics;
     bool recordPairs = false;
