@@ -7,12 +7,14 @@
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/CompiledExpressionSet.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/ThreadPool.h"
 #include "openmm/internal/hardware.h"
 #include "lepton/Parser.h"
 #include "lepton/ParsedExpression.h"
 #include "lepton/Operation.h"
 #include "SHA1.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -94,10 +96,25 @@ void checkVariables(const Lepton::ExpressionTreeNode& node, const set<string>& v
         checkVariables(child, variables);
 }
 
+// Lepton expressions contain mutable variable bindings and workspaces.
+// Create them at stable addresses on the controlling thread before use.
+struct Worker {
+    Lepton::CompiledExpression energy, derivative;
+    CompiledExpressionSet expressions;
+    int distanceIndex;
+    vector<pair<int, int>> parameterIndices;
+    vector<pair<string, int>> globals;
+    unique_ptr<CpuCustomNonbondedVector> batch;
+    vector<array<int, 3>> trace;
+    double potential;
+    size_t evaluated;
+    bool failed;
+};
+
 class CustomKernel final : public CalcCustomNonbondedForceKernel {
 public:
-    CustomKernel(const Platform& platform, bool useCpuVector) :
-            CalcCustomNonbondedForceKernel(Name(), platform), useCpuVector(useCpuVector) {}
+    CustomKernel(const Platform& platform, bool useCpuVector, int threads) :
+            CalcCustomNonbondedForceKernel(Name(), platform), useCpuVector(useCpuVector), workers(threads) {}
     void initialize(const System& system, const CustomNonbondedForce& force) override {
         for (index = 0; index < system.getNumForces(); index++)
             if (&system.getForce(index) == &force)
@@ -108,23 +125,26 @@ public:
         vector<string> names;
         for (int i = 0; i < force.getNumPerParticleParameters(); i++)
             names.push_back(force.getPerParticleParameterName(i));
-        if (useCpuVector) {
-            int width = mpiVectorWidth();
-            batch = make_unique<CpuCustomNonbondedVector>(parsed.createCompiledVectorExpression(width),
-                    radial.createCompiledVectorExpression(width), names, vector<string>());
-        }
-        else {
-            energy = parsed.createCompiledExpression();
-            derivative = radial.createCompiledExpression();
-            expressions.registerExpression(energy);
-            expressions.registerExpression(derivative);
-            distanceIndex = expressions.getVariableIndex("r");
-            for (const auto& name : names)
-                parameterIndices.emplace_back(expressions.getVariableIndex(name+"1"), expressions.getVariableIndex(name+"2"));
-        }
-        for (int i = 0; i < force.getNumGlobalParameters(); i++) {
-            auto name = force.getGlobalParameterName(i);
-            globals.emplace_back(name, useCpuVector ? -1 : expressions.getVariableIndex(name));
+        for (auto& worker : workers) {
+            if (useCpuVector) {
+                int width = mpiVectorWidth();
+                worker.batch = make_unique<CpuCustomNonbondedVector>(parsed.createCompiledVectorExpression(width),
+                        radial.createCompiledVectorExpression(width), names, vector<string>());
+            }
+            else {
+                worker.energy = parsed.createCompiledExpression();
+                worker.derivative = radial.createCompiledExpression();
+                auto& expressions = worker.expressions;
+                expressions.registerExpression(worker.energy);
+                expressions.registerExpression(worker.derivative);
+                worker.distanceIndex = expressions.getVariableIndex("r");
+                for (const auto& name : names)
+                    worker.parameterIndices.emplace_back(expressions.getVariableIndex(name+"1"), expressions.getVariableIndex(name+"2"));
+            }
+            for (int i = 0; i < force.getNumGlobalParameters(); i++) {
+                auto name = force.getGlobalParameterName(i);
+                worker.globals.emplace_back(name, useCpuVector ? -1 : worker.expressions.getVariableIndex(name));
+            }
         }
         vector<double> values;
         numParams = names.size();
@@ -147,26 +167,103 @@ public:
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         auto& data = *static_cast<MpiCpuData*>(context.getPlatformData());
+        // A previous term may have failed while sizing a private buffer.
+        // All rank communication belongs to the enclosing force request.
+        if (data.workerFailed)
+            return 0;
         MpiProfile::Timer timer(data.profile, MpiProfile::Nonbonded);
         auto& list = *data.neighbors;
         if (generation != list.getGeneration())
             updateExclusions(data);
-        if (batch) {
-            for (const auto& global : globals)
-                batch->setGlobal(global.first, context.getParameter(global.first));
-            if (batch->rvec.size() == 8)
-                executeBatches<8>(data, includeForces, includeEnergy);
-            else
-                executeBatches<4>(data, includeForces, includeEnergy);
-            return 0;
+        for (auto& worker : workers) {
+            if (data.recordPairs)
+                worker.trace.clear();
+            else if (!worker.trace.empty())
+                vector<array<int, 3>>().swap(worker.trace);
+            worker.potential = 0;
+            worker.evaluated = 0;
+            worker.failed = false;
+            for (const auto& global : worker.globals) {
+                double value = context.getParameter(global.first);
+                if (worker.batch)
+                    worker.batch->setGlobal(global.first, value);
+                else
+                    worker.expressions.setVariable(global.second, value);
+            }
         }
-        for (const auto& global : globals)
-            expressions.setVariable(global.second, context.getParameter(global.first));
+        const size_t count = list.getPairs().size();
+        if (!data.pool)
+            computeRange(data, workers[0], nullptr, 0, count, includeForces, includeEnergy);
+        else {
+            // Give every worker an initial chunk, then let faster workers
+            // claim more work. MPI and all profiling clocks stay on the host.
+            const size_t block = min<size_t>(4096, max<size_t>(8, count/(16*workers.size())));
+            atomic<size_t> next(block*workers.size());
+            data.pool->execute([&](ThreadPool&, int thread) {
+                auto& worker = workers[thread];
+                try {
+                    auto& buffer = data.workerForces[thread];
+                    if (data.clearWorkerForces) {
+                        if (buffer.capacity()/4 > list.getNumSlots())
+                            vector<Vec3>().swap(buffer);
+                        buffer.assign(list.getNumSlots(), Vec3());
+                    }
+                    for (size_t start = thread*block; start < count; start = next.fetch_add(block, memory_order_relaxed))
+                        computeRange(data, worker, buffer.data(), start, min(start+block, count), includeForces, includeEnergy);
+                }
+                catch (...) {
+                    worker.failed = true;
+                }
+            });
+            data.pool->waitForThreads();
+            data.clearWorkerForces = false;
+        }
+        for (size_t i = 0; i < workers.size(); i++) {
+            const auto& worker = workers[i];
+            data.workerFailed |= worker.failed;
+            data.potential += worker.potential;
+            data.diagnostics.workerPairs[i] += worker.evaluated;
+            if (data.profile.enabled) {
+                data.profile.pairs += worker.evaluated;
+                data.profile.workerPairs[i] += worker.evaluated;
+            }
+            if (data.recordPairs)
+                data.diagnostics.evaluated.insert(data.diagnostics.evaluated.end(), worker.trace.begin(), worker.trace.end());
+        }
+        return 0; // One energy reduction over all selected terms in finishComputation.
+    }
+    void copyParametersToContext(ContextImpl&, const CustomNonbondedForce&, int, int) override {
+        throw OpenMMException("MpiCpu requires a new Context for per-particle parameter or table changes");
+    }
+private:
+    static void addPairForce(MpiCpuData& data, Vec3* buffer, const MpiNeighborList::Pair& pair, const Vec3& force) {
+        if (buffer) {
+            buffer[pair.first] += force;
+            buffer[pair.second] -= force;
+        }
+        else {
+            data.forces[pair.first] += force;
+            data.neighbors->secondForce(data, pair.second) -= force;
+        }
+    }
+
+    void computeRange(MpiCpuData& data, Worker& worker, Vec3* buffer, size_t start, size_t end,
+                      bool includeForces, bool includeEnergy) const {
+        if (worker.batch) {
+            if (worker.batch->rvec.size() == 8)
+                executeBatches<8>(data, worker, buffer, start, end, includeForces, includeEnergy);
+            else
+                executeBatches<4>(data, worker, buffer, start, end, includeForces, includeEnergy);
+            return;
+        }
+        const auto& list = *data.neighbors;
+        auto& expressions = worker.expressions;
+        const auto& parameterIndices = worker.parameterIndices;
         double total = 0;
         size_t evaluated = 0;
         const auto& pairs = list.getPairs();
-        auto skip = excluded.begin();
-        for (size_t i = 0; i < pairs.size(); i++) {
+        auto skip = lower_bound(excluded.begin(), excluded.end(), start);
+        for (size_t i = start; i < end; i++) {
             if (i == *skip) {
                 ++skip;
                 continue;
@@ -180,32 +277,24 @@ public:
             int b = list.secondId(pair.second);
             evaluated++;
             if (data.recordPairs)
-                data.diagnostics.evaluated.push_back({index, a, b});
+                worker.trace.push_back({index, a, b});
             double r = sqrt(r2);
-            expressions.setVariable(distanceIndex, r);
+            expressions.setVariable(worker.distanceIndex, r);
             size_t width = parameterIndices.size();
             for (size_t k = 0; k < width; k++) {
                 expressions.setVariable(parameterIndices[k].first, parameters[a*width+k]);
                 expressions.setVariable(parameterIndices[k].second, parameters[b*width+k]);
             }
             if (includeEnergy)
-                total += energy.evaluate();
+                total += worker.energy.evaluate();
             if (includeForces) {
                 // delta points from a to b, so F_a = dU/dr * delta/r.
-                Vec3 f = delta*(derivative.evaluate()/r);
-                data.forces[pair.first] += f;
-                list.secondForce(data, pair.second) -= f;
+                addPairForce(data, buffer, pair, delta*(worker.derivative.evaluate()/r));
             }
         }
-        data.potential += total;
-        if (data.profile.enabled)
-            data.profile.pairs += evaluated;
-        return 0; // One energy reduction over all selected terms in finishComputation.
+        worker.potential += total;
+        worker.evaluated += evaluated;
     }
-    void copyParametersToContext(ContextImpl&, const CustomNonbondedForce&, int, int) override {
-        throw OpenMMException("MpiCpu requires a new Context for per-particle parameter or table changes");
-    }
-private:
     // Both precisions share the same sorted indices and end sentinel.
     // Retained rows preserve pair IDs even when their local slots change.
     void updateExclusions(const MpiCpuData& data) {
@@ -223,8 +312,10 @@ private:
     }
 
     template<int Width>
-    void executeBatches(MpiCpuData& data, bool includeForces, bool includeEnergy) {
-        auto& list = *data.neighbors;
+    void executeBatches(MpiCpuData& data, Worker& worker, Vec3* buffer, size_t start, size_t end,
+                        bool includeForces, bool includeEnergy) const {
+        const auto& list = *data.neighbors;
+        auto& batch = worker.batch;
         const auto& pairs = list.getPairs();
         MpiNeighborList::Pair slots[Width];
         Vec3 deltas[Width];
@@ -248,15 +339,14 @@ private:
                     total += result.energy[lane];
                 if (includeForces) {
                     Vec3 f = deltas[lane]*(result.derivative[lane]/radii[lane]);
-                    data.forces[slots[lane].first] += f;
-                    list.secondForce(data, slots[lane].second) -= f;
+                    addPairForce(data, buffer, slots[lane], f);
                 }
             }
             evaluated += used;
             used = 0;
         };
-        auto skip = excluded.begin();
-        for (size_t i = 0; i < pairs.size(); i++) {
+        auto skip = lower_bound(excluded.begin(), excluded.end(), start);
+        for (size_t i = start; i < end; i++) {
             if (i == *skip) {
                 ++skip;
                 continue;
@@ -268,7 +358,7 @@ private:
                 continue;
             int a = data.owned[p.first].id, b = list.secondId(p.second);
             if (data.recordPairs)
-                data.diagnostics.evaluated.push_back({index, a, b});
+                worker.trace.push_back({index, a, b});
             slots[used] = p;
             deltas[used] = delta;
             radii[used] = sqrt(r2);
@@ -282,30 +372,25 @@ private:
         }
         if (used)
             flush();
-        data.potential += total;
-        if (data.profile.enabled)
-            data.profile.pairs += evaluated;
+        worker.potential += total;
+        worker.evaluated += evaluated;
     }
 
     const bool useCpuVector;
     size_t numParams;
-    unique_ptr<CpuCustomNonbondedVector> batch;
+    vector<Worker> workers;
     vector<float> vectorParameters;
     size_t generation = 0;
     vector<size_t> excluded;
-    int index, distanceIndex;
+    int index;
     double cutoff;
-    Lepton::CompiledExpression energy, derivative;
-    CompiledExpressionSet expressions;
-    vector<pair<string, int>> globals;
-    vector<pair<int, int>> parameterIndices;
     vector<double> parameters;
     unordered_set<uint64_t> exclusions;
 };
 }
 
-KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform, bool useCpuVector) {
-    return new CustomKernel(platform, useCpuVector);
+KernelImpl* OpenMM::createMpiCustomNonbondedKernel(const Platform& platform, bool useCpuVector, int threads) {
+    return new CustomKernel(platform, useCpuVector, threads);
 }
 
 array<unsigned char, 20> OpenMM::validateMpiForces(const System& system, const Vec3* box, bool useCpuVector) {

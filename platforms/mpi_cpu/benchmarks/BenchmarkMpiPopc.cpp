@@ -70,16 +70,16 @@ void tile(System& system, int side, vector<Vec3>& positions) {
 }
 
 void run(int argc, char** argv, int rank, int ranks) {
-    require(argc == 10 || argc == 11, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
-            "x drift, CPU threads (0 for MPI) and optional MPI kernel (Scalar or CpuVector)");
+    require(argc >= 10 && argc <= 12, "Expected CPU plugin, MPI plugin, fixture, tiles per side, warmup, steps, repeats, "
+            "x drift, CPU threads (0 for MPI), optional MPI kernel (Scalar or CpuVector) and optional threads per rank");
     Platform::loadPluginLibrary(argv[1]);
     Platform::loadPluginLibrary(argv[2]);
     string directory = argv[3];
     int side = stoi(argv[4]), warmup = stoi(argv[5]), steps = stoi(argv[6]), repeats = stoi(argv[7]);
     double drift = stod(argv[8]);
     int threads = stoi(argv[9]);
-    string kernel = threads ? "CPU" : (argc == 11 ? argv[10] : "Scalar");
-    require(!threads || argc == 10, "Only MPI runs accept a kernel choice");
+    string kernel = threads ? "CPU" : (argc >= 11 ? argv[10] : "Scalar");
+    require(!threads || argc == 10, "Only MPI runs accept kernel and worker options");
     require(side > 0 && side <= 128 && warmup > 0 && steps > 0 && repeats > 0 && isfinite(drift), "Invalid workload");
     require(threads >= 0 && (threads == 0 || ranks == 1), "Run CPU with a single rank");
     ifstream xml(directory+"/system.xml");
@@ -114,10 +114,13 @@ void run(int argc, char** argv, int rank, int ranks) {
     map<string, string> properties;
     if (threads)
         properties["Threads"] = to_string(threads);
-    else
+    else {
         properties["NonbondedKernel"] = kernel;
+        properties["Threads"] = argc == 12 ? argv[11] : "1";
+    }
     VerletIntegrator verlet(0.001);
     Context context(*system, verlet, platform, properties);
+    int workers = stoi(platform.getPropertyValue(context, "Threads"));
     context.setPositions(positions);
     double energyError = 0, forceError = 0;
     {
@@ -149,7 +152,8 @@ void run(int argc, char** argv, int rank, int ranks) {
         cout << "platform,kernel,tiles,particles,ranks,threads,drift,warmup,steps,repeat,rank,initialEnergyErrorPerTile,initialForceError,"
              << "finalEnergyPerTile,wall_s,owned,ghosts,bondGhosts,candidates,builds,bondBuilds,pairs,migrants,ghostBytes,reverseBytes,calls,"
              << "nonbonded_s,bonded_s,neighbors_s,routes_s,ghost_s,reverse_s,integrate_s,migrate_s,"
-             << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes" << endl;
+             << "mpiControl_s,mpiRoutes_s,mpiGhost_s,mpiReverse_s,mpiMigrate_s,repairs,searchedRows,referenceBytes,"
+             << "minWorkerPairs,maxWorkerPairs,peakWorkerForceBytes" << endl;
     for (int repeat = 0; repeat < repeats; repeat++) {
         context.setTime(0);
         context.setStepCount(0);
@@ -189,11 +193,15 @@ void run(int argc, char** argv, int rank, int ranks) {
         row.insert(row.end(), p.seconds.begin(), p.seconds.end());
         if (!threads) {
             const auto& d = mpi.getPairDiagnostics(context);
+            require(p.workerPairs.size() == size_t(workers) && accumulate(p.workerPairs.begin(), p.workerPairs.end(), 0ULL) == p.pairs,
+                    "Incorrect worker count or pair accounting");
+            auto limits = minmax_element(p.workerPairs.begin(), p.workerPairs.end());
             row.insert(row.end(), {double(d.repairs-repairs), double(d.searchedRows-searchedRows),
-                                   double(p.referenceVectors*sizeof(Vec3))});
+                                   double(p.referenceVectors*sizeof(Vec3)), double(*limits.first), double(*limits.second),
+                                   double(p.peakWorkerForceBytes)});
         }
         else
-            row.insert(row.end(), 3, 0);
+            row.insert(row.end(), 6, 0);
         vector<double> rows(row.size()*ranks);
         MPI_Gather(row.data(), int(row.size()), MPI_DOUBLE, rows.data(), int(row.size()), MPI_DOUBLE, 0, MPI_COMM_WORLD);
         double endEnergy = context.getState(State::Energy).getPotentialEnergy()/(side*side);
@@ -201,7 +209,7 @@ void run(int argc, char** argv, int rank, int ranks) {
         if (rank == 0)
             for (int r = 0; r < ranks; r++) {
                 cout << setprecision(15) << platform.getName() << "," << kernel << "," << side << "," << system->getNumParticles()
-                     << "," << ranks << "," << max(1, threads) << "," << drift << "," << warmup << "," << steps
+                     << "," << ranks << "," << workers << "," << drift << "," << warmup << "," << steps
                      << "," << repeat << "," << r << "," << energyError << "," << forceError << "," << endEnergy;
                 for (size_t i = 0; i < row.size(); i++)
                     cout << "," << rows[r*row.size()+i];

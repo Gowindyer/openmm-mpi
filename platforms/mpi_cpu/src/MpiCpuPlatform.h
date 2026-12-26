@@ -13,11 +13,14 @@ namespace OpenMM {
 struct MpiCpuData;
 class MpiNeighborList;
 class MpiBonded;
+class ThreadPool;
 
 struct MpiPairDiagnostics {
     int ghosts = 0, builds = 0, repairs = 0;
     size_t searchedRows = 0;
     size_t candidates = 0;
+    // Counts for the last force request, summed over selected pair terms.
+    std::vector<size_t> workerPairs;
     // Force index, lower global ID, higher global ID. Only collected on request.
     std::vector<std::array<int, 3>> evaluated;
     // Force index and topology index distinguish repeated bonds and angles.
@@ -55,7 +58,7 @@ struct MpiCpuData {
         int id;
         Vec3 position, velocity;
     };
-    MpiCpuData(const System& system, const std::string& cellScale);
+    MpiCpuData(const System& system, const std::string& cellScale, int numThreads);
     static double parseCellScale(const std::string& value);
     ~MpiCpuData();
     MpiCpuData(const MpiCpuData&) = delete;
@@ -81,6 +84,11 @@ struct MpiCpuData {
     std::unique_ptr<MpiBonded> bonded;
     unsigned int neighborGroups = 0, bondedGroups = 0;
     std::string cellScale;
+    const std::string threads;
+    std::unique_ptr<ThreadPool> pool;
+    // Reuse one owned + ghost force array per worker across pair terms.
+    std::vector<std::vector<Vec3>> workerForces;
+    bool clearWorkerForces = false, workerFailed = false;
     MpiPairDiagnostics diagnostics;
     MpiProfile profile;
     bool recordPairs = false, useCpuVector = false;

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 #include <mpi.h>
 
 namespace OpenMM {
@@ -17,6 +18,8 @@ struct MpiProfile {
     std::array<double, Count> seconds{};
     std::uint64_t pairs = 0, ghostVectors = 0, reverseVectors = 0, migrants = 0, calls = 0;
     std::uint64_t referenceVectors = 0;
+    std::vector<std::uint64_t> workerPairs;
+    std::uint64_t peakWorkerForceBytes = 0;
     bool enabled = false;
 
     // Exclude nested phases (especially blocking MPI calls) from the

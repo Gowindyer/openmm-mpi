@@ -6,6 +6,7 @@
 #include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
+#include "openmm/internal/ThreadPool.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -25,8 +26,8 @@ double MpiCpuData::parseCellScale(const string& value) {
     return 0;
 }
 
-MpiCpuData::MpiCpuData(const System& system, const string& cellScale) :
-        count(system.getNumParticles()), cellScale(cellScale) {
+MpiCpuData::MpiCpuData(const System& system, const string& cellScale, int numThreads) :
+        count(system.getNumParticles()), cellScale(cellScale), threads(to_string(numThreads)) {
     MPI_Comm_dup(MPI_COMM_WORLD, &comm);
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
@@ -41,8 +42,14 @@ MpiCpuData::MpiCpuData(const System& system, const string& cellScale) :
         else if (dynamic_cast<const HarmonicBondForce*>(&force) || dynamic_cast<const HarmonicAngleForce*>(&force))
             bondedGroups |= 1u<<force.getForceGroup();
     }
-    if (cutoff > 0)
+    if (cutoff > 0) {
         neighbors = make_unique<MpiNeighborList>(cutoff, parseCellScale(cellScale));
+        if (numThreads > 1) {
+            pool = make_unique<ThreadPool>(numThreads);
+            workerForces.resize(numThreads);
+        }
+        diagnostics.workerPairs.resize(numThreads);
+    }
     if (bondedGroups)
         bonded = make_unique<MpiBonded>(system, size);
 
