@@ -26,6 +26,8 @@ MpiCpuPlatform::MpiCpuPlatform() {
     setPropertyDefaultValue("NonbondedKernel", "Scalar");
     platformProperties.push_back("Threads");
     setPropertyDefaultValue("Threads", "1");
+    platformProperties.push_back("OverlapHalo");
+    setPropertyDefaultValue("OverlapHalo", "false");
     KernelFactory* factory = createMpiCpuKernelFactory();
     registerKernelFactory(CalcForcesAndEnergyKernel::Name(), factory);
     registerKernelFactory(UpdateStateDataKernel::Name(), factory);
@@ -47,7 +49,7 @@ namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
 enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 9;
+constexpr int compatibilityVersion = 10;
 
 int parseThreads(const string& value) {
     int n = 0;
@@ -60,7 +62,7 @@ int parseThreads(const string& value) {
 const char* issueMessages[] = {"", "empty System", "constraints are unsupported",
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
     "invalid platform properties (CellScale must be 0.5, 1 or 2, NonbondedKernel must be Scalar or CpuVector, "
-    "and Threads must be a positive integer up to the host logical processor count)",
+    "OverlapHalo must be true or false and Threads must be a positive integer up to the host logical processor count)",
     "expected VerletIntegrator", "expected a finite positive step size",
     "integrator already bound to a different Context"};
 
@@ -109,8 +111,10 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     string scale = properties.count("CellScale") ? properties.at("CellScale") : getPropertyDefaultValue("CellScale");
     string kernel = properties.count("NonbondedKernel") ? properties.at("NonbondedKernel") : getPropertyDefaultValue("NonbondedKernel");
     int threads = parseThreads(properties.count("Threads") ? properties.at("Threads") : getPropertyDefaultValue("Threads"));
-    size_t known = properties.count("CellScale")+properties.count("NonbondedKernel")+properties.count("Threads");
-    bool invalid = threads == 0 || properties.size() != known ||
+    string overlap = properties.count("OverlapHalo") ? properties.at("OverlapHalo") : getPropertyDefaultValue("OverlapHalo");
+    size_t known = properties.count("CellScale")+properties.count("NonbondedKernel")+properties.count("Threads")+
+                   properties.count("OverlapHalo");
+    bool invalid = threads == 0 || properties.size() != known || (overlap != "true" && overlap != "false") ||
                    MpiCpuData::parseCellScale(scale) == 0 || (kernel != "Scalar" && kernel != "CpuVector");
     int local[] = {checkLocal(system, integrator, box, invalid, integratorInUse),
                    compatibilityVersion, -compatibilityVersion, system.getNumParticles(), -system.getNumParticles()};
@@ -149,7 +153,7 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
     // the same broadcasts everywhere before reporting any discrepancy.
     double settings[] = {box[0][0], box[1][1], box[2][2], integrator.getStepSize(),
                          integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups()),
-                         MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector"), double(threads)};
+                         MpiCpuData::parseCellScale(scale), double(kernel == "CpuVector"), double(threads), double(overlap == "true")};
     double reference[1024];
     copy(begin(settings), end(settings), reference);
     MPI_Bcast(reference, (int) std::size(settings), MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -175,6 +179,7 @@ void MpiCpuPlatform::contextCreated(ContextImpl& context, const map<string, stri
     auto* data = new MpiCpuData(context.getSystem(), properties.count("CellScale") ?
                                 properties.at("CellScale") : getPropertyDefaultValue("CellScale"), threads);
     data->useCpuVector = kernel == "CpuVector";
+    data->overlapHalo = (properties.count("OverlapHalo") ? properties.at("OverlapHalo") : getPropertyDefaultValue("OverlapHalo")) == "true";
     context.setPlatformData(data);
 }
 
@@ -183,6 +188,10 @@ const string& MpiCpuPlatform::getPropertyValue(const Context& context, const str
         return getData(context).cellScale;
     if (property == "Threads")
         return getData(context).threads;
+    if (property == "OverlapHalo") {
+        static const string yes = "true", no = "false";
+        return getData(context).overlapHalo ? yes : no;
+    }
     if (property == "NonbondedKernel") {
         static const string scalar = "Scalar", vector = "CpuVector";
         return getData(context).useCpuVector ? vector : scalar;

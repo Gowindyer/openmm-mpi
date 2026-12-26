@@ -37,14 +37,27 @@ public:
         if (requests.empty())
             return;
         MpiProfile::Timer timer(data.profile, phase);
+        post(data, tag, source, target, type, reverse);
+        wait(data);
+    }
+
+    // Split only the forward halo exchange. Its buffers and schedule must
+    // stay fixed until the controlling thread completes the matching wait.
+    template<class T>
+    void post(MpiCpuData& data, Tag tag, const T* source, T* target, MPI_Datatype type, bool reverse = false) {
         int next = 0;
         for (const auto& edge : (reverse ? sends : receives))
             MPI_Irecv(target+edge.offset, edge.count, type, edge.rank, tag, data.comm, &requests[next++]);
         for (const auto& edge : (reverse ? receives : sends))
             MPI_Isend(source+edge.offset, edge.count, type, edge.rank, tag, data.comm, &requests[next++]);
-        MPI_Waitall(next, requests.data(), MPI_STATUSES_IGNORE);
         if (data.profile.enabled)
-            data.profile.calls += next+1;
+            data.profile.calls += next;
+    }
+
+    void wait(MpiCpuData& data) {
+        MPI_Waitall(int(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+        if (data.profile.enabled)
+            data.profile.calls++;
     }
 
 private:

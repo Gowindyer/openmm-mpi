@@ -22,6 +22,7 @@ def percentile(values, fraction):
 
 def read(paths):
     runs = defaultdict(lambda: defaultdict(dict))
+    overlap_modes = set()
     for path in paths:
         with path.open(newline="") as source:
             reader = csv.DictReader(source)
@@ -30,6 +31,10 @@ def read(paths):
                     raise ValueError(f"Malformed CSV row in {path}")
                 # Original PR7 logs predate the kernel selector.
                 row.setdefault("kernel", "CPU" if row["platform"] == "CPU" else "Scalar")
+                if row["platform"] == "MpiCpu":
+                    overlap_modes.add(row.get("overlapHalo", "0"))
+                    if len(overlap_modes) != 1 or not overlap_modes <= {"0", "1"}:
+                        raise ValueError("Summarize each OverlapHalo setting in its own directory")
                 if row["kernel"] not in (("CPU",) if row["platform"] == "CPU" else ("Scalar", "CpuVector")):
                     raise ValueError(f"Invalid kernel in {path}")
                 key = tuple(row[field] for field in CONFIG)
@@ -77,6 +82,14 @@ def summarize(key, repeats, phases):
                 raise ValueError(f"Invalid active halo size in {key}")
             if any(r["referenceBytes"] != 0 for r in rows):
                 raise ValueError(f"Repair sent frozen positions in {key}")
+        if mpi and "overlapHalo" in rows[0]:
+            for row in rows:
+                if not (0 <= row["overlapSteps"] <= row["haloRefreshes"] <= steps
+                        and 0 <= row["earlyPairs"] <= min(row["earlyCandidates"], row["pairs"])
+                        and 0 <= row["haloWait_s"] <= row["mpiGhost_s"]+1e-7
+                        and bool(row["earlyCandidates"]) == bool(row["overlapSteps"])
+                        and (row["overlapHalo"] or not row["overlapSteps"])):
+                    raise ValueError(f"Inconsistent overlap measurements in {key}")
         if mpi and (any(row["calls"] <= 0 for row in rows) or sum(row["pairs"] for row in rows) <= 0):
             raise ValueError(f"Missing MPI counters in {key}")
         if mpi and any(len({row[field] for row in rows}) != 1 for field in ("builds", "repairs")):
@@ -108,6 +121,14 @@ def summarize(key, repeats, phases):
         return median(max(row[field] for row in rows)/average for rows, average in zip(windows, averages))
 
     if mpi:
+        result["mpi_ghost_mean_ms"] = 1000*total("mpiGhost_s")/len(all_rows)/steps
+        if "overlapHalo" in all_rows[0]:
+            result.update(overlap_halo=int(all_rows[0]["overlapHalo"]),
+                          halo_refreshes_per_rank=total("haloRefreshes")/len(all_rows),
+                          overlap_steps_per_rank=total("overlapSteps")/len(all_rows),
+                          early_candidates_step=total("earlyCandidates")/steps/len(windows),
+                          early_pairs_step=total("earlyPairs")/steps/len(windows),
+                          halo_wait_mean_ms=1000*total("haloWait_s")/len(all_rows)/steps)
         if "activeGhosts" in all_rows[0]:
             result.update(active_ghost_owned=total("activeGhosts")/total("owned"),
                           max_halo_peers=max(row["haloPeers"] for row in all_rows),
@@ -163,7 +184,8 @@ def compare(summaries, baseline):
         row["baseline_ms_step"] = float(old["ms_step"])
         row["vs_baseline"] = row["baseline_ms_step"]/row["ms_step"]
         if row["platform"] == "MpiCpu":
-            for field in ("mpi_pct", "mpi_mean_ms", "vector_bytes_step", "reference_bytes_step"):
+            for field in ("mpi_pct", "mpi_mean_ms", "mpi_ghost_mean_ms", "halo_wait_mean_ms",
+                          "vector_bytes_step", "reference_bytes_step"):
                 if old.get(field):
                     row["baseline_"+field] = float(old[field])
 

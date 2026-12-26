@@ -193,6 +193,65 @@ void testCells(MpiCpuPlatform& platform, int rank, int size, const string& kerne
     }
 }
 
+void testOverlap(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    // Local clusters straddle the seam. Other ranks are empty. Move a
+    // particle on every step so a stale receive buffer changes the force.
+    System system;
+    makeBox(system, 62);
+    addTerm(system, 0.65, 1).addExclusion(4, 5);
+    addTerm(system, 0.48, 2).addExclusion(0, 61);
+    VerletIntegrator a(0.002), b(0.002);
+    a.setIntegrationForceGroups(0);
+    b.setIntegrationForceGroups(0);
+    Context blocking(system, a, platform, {{"NonbondedKernel", kernel}, {"OverlapHalo", "false"}});
+    Context concurrent(system, b, platform, {{"NonbondedKernel", kernel}, {"OverlapHalo", "true"}});
+    check(platform.getPropertyValue(blocking, "OverlapHalo") == "false" &&
+          platform.getPropertyValue(concurrent, "OverlapHalo") == "true", "OverlapHalo property mismatch");
+    vector<Vec3> x, v;
+    if (rank == 0) {
+        for (int i = 0; i < 62; i++)
+            x.emplace_back((i%2 ? -1 : 1)*(0.11+0.012*(i%7)), 0.08*(i/14), 0.035*(i%11));
+        x[61][0] = -0.005;
+        v.resize(x.size());
+        v[61][0] = 1.1;
+    }
+    for (Context* c : {&blocking, &concurrent}) {
+        c->setPositions(x);
+        c->setVelocities(v);
+        platform.recordPairs(*c, true);
+    }
+    int step = 0;
+    for (int mask : {-1, 2, 0, 4, -1, 2, -1}) {
+        if (step) {
+            a.step(1);
+            b.step(1);
+        }
+        blocking.setParameter("strength", 0.5+0.1*step);
+        concurrent.setParameter("strength", 0.5+0.1*step);
+        platform.startProfiling(blocking);
+        auto expected = blocking.getState(fields, false, mask);
+        auto before = platform.stopProfiling(blocking);
+        platform.startProfiling(concurrent);
+        auto state = concurrent.getState(fields, false, mask);
+        auto after = platform.stopProfiling(concurrent);
+        verifyPairs(platform, concurrent, state, rank, size, mask);
+        if (!rank)
+            compareState(state, expected, kernel == "Scalar" ? 1e-10 : 5e-5);
+        bool active = step && mask && size > 1 && (rank == 0 || rank == size-1);
+        check(!before.overlapSteps && !before.earlyCandidates && !before.earlyPairs,
+              "Blocking mode scheduled early work");
+        check(after.haloRefreshes == size_t(active) && after.overlapSteps == size_t(active) &&
+              (after.earlyPairs > 0) == active && after.earlyPairs <= after.earlyCandidates &&
+              after.earlyPairs <= after.pairs, "Incorrect overlap scheduling or force mask");
+        check(before.pairs == after.pairs && before.ghostVectors == after.ghostVectors &&
+              before.reverseVectors == after.reverseVectors && before.haloMessages == after.haloMessages &&
+              before.calls == after.calls, "Overlap changed the exchange or pair count");
+        if (step == 3 && size > 1)
+            check(platform.getPairDiagnostics(concurrent).repairs == 1, "Missing overlap route repair");
+        step++;
+    }
+}
+
 void testThreadBuffers(MpiCpuPlatform& platform, int rank, const string& kernel) {
     // Compare two simultaneous contexts on the same rank. Both terms
     // write to shared endpoints and have different exclusions and cutoffs.
@@ -461,7 +520,10 @@ void testRemoteMigration(MpiCpuPlatform& platform, int rank, int size, const str
             mpi.setVelocities(speeds);
             verlet.step(1);
         }
+        platform.startProfiling(mpi);
         auto state = mpi.getState(fields);
+        auto profile = platform.stopProfiling(mpi);
+        check(!profile.earlyPairs && !profile.overlapSteps, "A ghost-only pair ran before completion");
         verifyPairs(platform, mpi, state, rank, size, -1);
         const auto& stats = platform.getPairDiagnostics(mpi);
         check(stats.builds == 1 && stats.repairs == step, "Missing remote route repair");
@@ -792,6 +854,7 @@ void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
     for (string kernel : {"Scalar", "CpuVector"}) {
         testTables(platform, rank, size, kernel);
         testCells(platform, rank, size, kernel);
+        testOverlap(platform, rank, size, kernel);
         if (platform.getPropertyDefaultValue("Threads") != "1")
             testThreadBuffers(platform, rank, kernel);
         testLennardJones(platform, rank, size, kernel);
