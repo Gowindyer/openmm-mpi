@@ -2,6 +2,7 @@
 #define OPENMM_MPICPUPLATFORM_H_
 
 #include "openmm/internal/DistributedPlatform.h"
+#include "MpiProfile.h"
 #include "openmm/Vec3.h"
 #include <array>
 #include <memory>
@@ -41,6 +42,8 @@ public:
     size_t getParticleStorageBytes(const Context& context) const;
     void recordPairs(Context& context, bool enable) const;
     const MpiPairDiagnostics& getPairDiagnostics(const Context& context) const;
+    void startProfiling(Context& context) const;
+    MpiProfile stopProfiling(Context& context) const;
     const std::string& getPropertyValue(const Context& context, const std::string& property) const override;
 private:
     const MpiCpuData& getData(const Context& context) const;
@@ -78,6 +81,7 @@ struct MpiCpuData {
     unsigned int neighborGroups = 0, bondedGroups = 0;
     std::string cellScale;
     MpiPairDiagnostics diagnostics;
+    MpiProfile profile;
     bool recordPairs = false;
 };
 

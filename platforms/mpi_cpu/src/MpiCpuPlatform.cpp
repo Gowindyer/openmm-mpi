@@ -197,3 +197,17 @@ void MpiCpuPlatform::recordPairs(Context& context, bool enable) const {
 const MpiPairDiagnostics& MpiCpuPlatform::getPairDiagnostics(const Context& context) const {
     return getData(context).diagnostics;
 }
+
+void MpiCpuPlatform::startProfiling(Context& context) const {
+    getData(context);
+    auto& data = *static_cast<MpiCpuData*>(getContextImpl(context).getPlatformData());
+    data.profile = MpiProfile();
+    data.profile.enabled = true;
+}
+
+MpiProfile MpiCpuPlatform::stopProfiling(Context& context) const {
+    getData(context);
+    auto& data = *static_cast<MpiCpuData*>(getContextImpl(context).getPlatformData());
+    data.profile.enabled = false;
+    return data.profile;
+}

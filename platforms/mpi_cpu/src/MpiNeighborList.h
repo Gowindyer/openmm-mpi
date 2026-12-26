@@ -26,7 +26,7 @@ public:
     Vec3 displacement(const MpiCpuData& data, const Pair& pair) const;
 
 private:
-    void buildRoutes(const MpiCpuData& data);
+    void buildRoutes(MpiCpuData& data);
     void buildPairs(const MpiCpuData& data);
     const double skin, radius, cellScale;
     bool dirty = true;

@@ -120,10 +120,12 @@ public:
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         auto& data = *static_cast<MpiCpuData*>(context.getPlatformData());
+        MpiProfile::Timer timer(data.profile, MpiProfile::Nonbonded);
         auto& list = *data.neighbors;
         for (const auto& global : globals)
             expressions.setVariable(global.second, context.getParameter(global.first));
         double total = 0;
+        size_t evaluated = 0;
         for (const auto& pair : list.getPairs()) {
             int a = data.owned[pair.first].id;
             int b = list.secondId(data, pair.second);
@@ -133,6 +135,7 @@ public:
             double r2 = delta.dot(delta);
             if (r2 >= cutoff*cutoff)
                 continue;
+            evaluated++;
             if (data.recordPairs)
                 data.diagnostics.evaluated.push_back({index, a, b});
             double r = sqrt(r2);
@@ -152,6 +155,8 @@ public:
             }
         }
         data.potential += total;
+        if (data.profile.enabled)
+            data.profile.pairs += evaluated;
         return 0; // One energy reduction over all selected terms in finishComputation.
     }
     void copyParametersToContext(ContextImpl&, const CustomNonbondedForce&, int, int) override {

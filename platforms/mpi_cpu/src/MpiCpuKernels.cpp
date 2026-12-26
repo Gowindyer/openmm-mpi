@@ -85,13 +85,14 @@ public:
     void initialize(const System&, const VerletIntegrator&) override {}
     void execute(ContextImpl& context, const VerletIntegrator& integrator) override {
         auto& data = dataFor(context);
+        MpiProfile::Timer timer(data.profile, MpiProfile::Integrate);
         double dt = integrator.getStepSize();
         // The integrator's step size is mutable after construction.  Agree on
         // it before any rank advances its particles or enters migration.
         if (!isfinite(dt) || dt <= 0)
             dt = 0;
         double limits[] = {dt, -dt};
-        MPI_Allreduce(MPI_IN_PLACE, limits, 2, MPI_DOUBLE, MPI_MIN, data.comm);
+        data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, limits, 2, MPI_DOUBLE, MPI_MIN, data.comm);
         if (limits[0] == 0 || limits[0] != -limits[1])
             throw OpenMMException("MpiCpu requires the same finite positive step size on every rank");
         int invalid = 0;
@@ -107,7 +108,7 @@ public:
                 if (!isfinite(next[j]) || !isfinite(p.velocity[j]))
                     invalid = 1;
         }
-        MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
+        data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
         if (invalid)
             throw OpenMMException("Nonfinite MpiCpu particle state");
         data.migrate();
@@ -143,12 +144,12 @@ public:
         for (const auto& param : context.getParameters())
             settings.push_back(param.second);
         auto root = settings;
-        MPI_Bcast(root.data(), (int) root.size(), MPI_DOUBLE, 0, data.comm);
+        data.profile.call(MpiProfile::MpiControl, MPI_Bcast, root.data(), (int) root.size(), MPI_DOUBLE, 0, data.comm);
         int mismatch = root != settings;
         for (double v : settings)
             if (!isfinite(v))
                 mismatch = 1;
-        MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, data.comm);
+        data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, data.comm);
         if (mismatch)
             throw OpenMMException("MpiCpu force requests or global parameters differ across ranks or are nonfinite");
         data.potential = 0;
@@ -178,12 +179,13 @@ public:
                 for (int j = 0; j < 3; j++)
                     if (!isfinite(force[j]))
                         invalid = 1;
-            MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
+            data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
             if (invalid)
                 throw OpenMMException("Nonfinite MpiCpu forces, check for overlapping particles");
         }
         if (includeEnergy)
-            MPI_Allreduce(MPI_IN_PLACE, &data.potential, 1, MPI_DOUBLE, MPI_SUM, data.comm);
+            data.profile.call(MpiProfile::MpiControl, MPI_Allreduce, MPI_IN_PLACE, &data.potential, 1,
+                              MPI_DOUBLE, MPI_SUM, data.comm);
         if (!isfinite(data.potential))
             throw OpenMMException("Nonfinite MpiCpu potential energy");
         return data.potential;

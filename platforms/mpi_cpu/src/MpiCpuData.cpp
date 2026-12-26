@@ -160,6 +160,7 @@ int MpiCpuData::owner(double x) const {
 void MpiCpuData::migrate() {
     if (size == 1)
         return;
+    MpiProfile::Timer timer(profile, MpiProfile::Migrate);
     // Send directly to the final owner, including multi-slab and periodic jumps.
     vector<int> sendCounts(size), recvCounts(size);
     for (const auto& p : owned) {
@@ -167,7 +168,7 @@ void MpiCpuData::migrate() {
         if (dest != rank)
             sendCounts[dest]++;
     }
-    MPI_Alltoall(sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, comm);
+    profile.call(MpiProfile::MpiMigrate, MPI_Alltoall, sendCounts.data(), 1, MPI_INT, recvCounts.data(), 1, MPI_INT, comm);
     auto sendOffsets = displacements(sendCounts);
     auto recvOffsets = displacements(recvCounts);
     int outgoing = sendOffsets.back()+sendCounts.back();
@@ -179,8 +180,10 @@ void MpiCpuData::migrate() {
         if (dest != rank)
             send[next[dest]++] = p;
     }
-    MPI_Alltoallv(send.data(), sendCounts.data(), sendOffsets.data(), particleType,
-                  recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
+    if (profile.enabled)
+        profile.migrants += outgoing;
+    profile.call(MpiProfile::MpiMigrate, MPI_Alltoallv, send.data(), sendCounts.data(), sendOffsets.data(), particleType,
+                 recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
     // A move between two other ranks can change this rank's bonded routes.
     if (bonded)
         bonded->updateOwners(*this, recv);
