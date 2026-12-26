@@ -228,8 +228,10 @@ void testLennardJones(MpiCpuPlatform& platform, int rank, int size, const string
             if (step == 1)
                 check(actual.getPositions()[1][0] > 6, "Expected a crossing after reverse exchange");
         }
-        if (size > 1 && step == 1)
-            check(platform.getPairDiagnostics(mpi).builds == 2, "Migration failed to invalidate routes");
+        if (size > 1 && step == 1) {
+            const auto& stats = platform.getPairDiagnostics(mpi);
+            check(stats.builds == 1 && stats.repairs == 1, "Short crossing triggered a full search");
+        }
         if (step < 12) {
             verlet.step(1);
             if (rank == 0) {
@@ -300,6 +302,122 @@ void testSkin(MpiCpuPlatform& platform, int rank, int size, const string& kernel
         pos[1][0] = 0.6;
     mpi.setPositions(pos);
     verifyPairs(platform, mpi, mpi.getState(fields), rank, size, -1);
+}
+
+void testMigrationRepair(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    System system;
+    makeBox(system, 10);
+    auto& first = addTerm(system, 1.1, 1);
+    auto& second = addTerm(system, 0.9, 2);
+    first.addExclusion(0, 1);
+    first.addExclusion(2, 3);
+    first.addExclusion(5, 6);
+    second.addExclusion(2, 0);
+    second.addExclusion(4, 3);
+    // Exact ballistic motion between requests lets us schedule crossings
+    // while still checking all forces and energies against Reference.
+    VerletIntegrator verlet(0.01), refVerlet(0.01);
+    verlet.setIntegrationForceGroups(0);
+    refVerlet.setIntegrationForceGroups(0);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
+    platform.recordPairs(mpi, true);
+    unique_ptr<Context> reference;
+    vector<Vec3> x, v;
+    if (rank == 0) {
+        // IDs 0, 3, 4 cross on steps 1, 3, 6. Pair (0,8) enters the
+        // cutoff after migration. Pair (0,9) stays in the original skin
+        // although its new distance exceeds the buffered cutoff.
+        x = {{5.994, 0, 0}, {0.32, 0.2, 0}, {5.64, 0.03, 0}, {0.025, 0.4, 0}, {0.055, 0.8, 0},
+             {5.5, 0.88, 0}, {5.14, 0.15, 0}, {0.75, 0, 0}, {1.12, 0, 0}, {4.678, 0, 0}};
+        v.resize(x.size());
+        v[0][0] = 1;
+        v[3][0] = v[4][0] = -1;
+        reference.reset(new Context(system, refVerlet, Platform::getPlatformByName("Reference")));
+        reference->setPositions(x);
+        reference->setVelocities(v);
+    }
+    mpi.setPositions(x);
+    mpi.setVelocities(v);
+    const auto& stats = platform.getPairDiagnostics(mpi);
+    auto verify = [&](int mask) {
+        auto state = mpi.getState(fields, false, mask);
+        verifyPairs(platform, mpi, state, rank, size, mask);
+        if (rank == 0)
+            compareState(state, reference->getState(fields, false, mask), kernel == "Scalar" ? 1e-10 : 5e-5);
+    };
+    auto advance = [&](int steps) {
+        verlet.step(steps);
+        if (reference)
+            refVerlet.step(steps);
+    };
+    auto total = [](size_t local) {
+        int value = local;
+        MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        return value;
+    };
+    verify(-1);
+    int initial = total(stats.candidates);
+    for (int step = 1; step <= 10; step++) {
+        advance(1);
+        // Group 2 misses two repairs. Its old exclusion indices are stale.
+        verify(step <= 3 ? 2 : -1);
+        int crossings = size == 1 ? 0 : 1+(step >= 3)+(step >= 6);
+        check(stats.builds == 1 && stats.repairs == crossings, "Wrong migration action");
+        check(total(stats.searchedRows) == 10+crossings, "Unexpected number of anchor searches");
+        check(total(stats.candidates) == initial, "Repair changed the buffered pair count");
+    }
+    advance(2);
+    verify(-1);
+    check(stats.builds == 2, "Migration reset the cumulative displacement");
+    // A large jump through multiple slabs invalidates the old snapshot.
+    if (reference) {
+        v[0][0] = 320;
+        reference->setVelocities(v);
+    }
+    mpi.setVelocities(v);
+    advance(1);
+    verify(-1);
+    check(stats.builds == 3, "Large jump must force a global rebuild");
+}
+
+void testRemoteMigration(MpiCpuPlatform& platform, int rank, int size, const string& kernel) {
+    if (size < 3)
+        return;
+    // The owner of ID 0 never moves and never receives a particle.
+    // Its partner changes owners twice, leaving an empty slab each time.
+    System system;
+    makeBox(system, 2);
+    system.setDefaultPeriodicBoxVectors(Vec3(6, 0, 0), Vec3(0, 6, 0), Vec3(0, 0, 6));
+    addTerm(system, 2.7, 0);
+    VerletIntegrator verlet(0.01);
+    Context mpi(system, verlet, platform, {{"NonbondedKernel", kernel}});
+    platform.recordPairs(mpi, true);
+    const double width = 6.0/size;
+    vector<Vec3> positions;
+    if (rank == 0)
+        positions = {{width-0.1, 0, 0}, {2*width-0.005, 0, 0}};
+    mpi.setPositions(positions);
+    for (int step = 0; step <= 2; step++) {
+        if (step) {
+            vector<Vec3> speeds;
+            if (rank == 0)
+                speeds = {{}, {step == 1 ? 1.0 : -1.0, 0, 0}};
+            mpi.setVelocities(speeds);
+            verlet.step(1);
+        }
+        auto state = mpi.getState(fields);
+        verifyPairs(platform, mpi, state, rank, size, -1);
+        const auto& stats = platform.getPairDiagnostics(mpi);
+        check(stats.builds == 1 && stats.repairs == step, "Missing remote route repair");
+        if (rank == 0) {
+            check(stats.searchedRows == 1, "Stationary anchor was searched again");
+            double r = state.getPositions()[1][0]-state.getPositions()[0][0];
+            double f = 2*0.7*0.5*0.625*(r-0.7);
+            double tolerance = kernel == "Scalar" ? 1e-12 : 1e-6;
+            near(state.getForces()[0][0], f, tolerance, "stationary anchor force");
+            near(state.getForces()[1][0], -f, tolerance, "migrating partner force");
+        }
+    }
 }
 
 void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
@@ -566,6 +684,8 @@ void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
         testCells(platform, rank, size, kernel);
         testLennardJones(platform, rank, size, kernel);
         testSkin(platform, rank, size, kernel);
+        testMigrationRepair(platform, rank, size, kernel);
+        testRemoteMigration(platform, rank, size, kernel);
     }
     testLocalHalo(platform, rank, size);
 }

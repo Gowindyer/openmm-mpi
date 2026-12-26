@@ -154,13 +154,16 @@ void testTrajectory(MpiCpuPlatform& platform, int rank, int size, System& system
     }
     size_t migrations = stats.bondOwnerUpdates-initialUpdates;
     checkTogether([&] {
+        if (stats.builds != 1 || (size > 1 && stats.repairs == 0))
+            throw runtime_error("POPC migration should reuse the nonbonded list within the skin");
         if (size > 1 && (migrations == 0 || stats.bondBuilds < 2 || (initialOwner && ownsCenter())))
             throw runtime_error("Expected POPC angle center migration and bonded route rebuild");
         if (rank != 0)
             return;
         auto report = [&](const string& name, const TrajectoryErrors& result, const TrajectoryErrors& limit) {
             cout << "POPC trajectory kernel=" << kernel << " ranks=" << size << " steps=" << steps << " migrations=" << migrations
-                 << " bondBuilds=" << stats.bondBuilds << " against=" << name << " energyError=" << result.energy
+                 << " builds=" << stats.builds << " repairs=" << stats.repairs << " bondBuilds=" << stats.bondBuilds
+                 << " against=" << name << " energyError=" << result.energy
                  << " kineticError=" << result.kinetic << " forceError=" << result.force
                  << " positionError=" << result.position << " velocityError=" << result.velocity << endl;
             if (result.energy > limit.energy || result.kinetic > limit.kinetic || result.force > limit.force ||
