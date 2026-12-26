@@ -2,6 +2,7 @@
 #include "MpiBonded.h"
 #include "MpiNeighborList.h"
 #include "openmm/CustomNonbondedForce.h"
+#include "openmm/HarmonicAngleForce.h"
 #include "openmm/HarmonicBondForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
@@ -37,12 +38,12 @@ MpiCpuData::MpiCpuData(const System& system, const string& cellScale) :
             cutoff = max(cutoff, term->getCutoffDistance());
             neighborGroups |= 1u<<force.getForceGroup();
         }
-        else if (dynamic_cast<const HarmonicBondForce*>(&force))
-            bondGroups |= 1u<<force.getForceGroup();
+        else if (dynamic_cast<const HarmonicBondForce*>(&force) || dynamic_cast<const HarmonicAngleForce*>(&force))
+            bondedGroups |= 1u<<force.getForceGroup();
     }
     if (cutoff > 0)
         neighbors = make_unique<MpiNeighborList>(cutoff, parseCellScale(cellScale));
-    if (bondGroups)
+    if (bondedGroups)
         bonded = make_unique<MpiBonded>(system, size);
 
     static_assert(sizeof(Vec3) == 3*sizeof(double) && is_standard_layout<Vec3>::value);
@@ -180,7 +181,7 @@ void MpiCpuData::migrate() {
     }
     MPI_Alltoallv(send.data(), sendCounts.data(), sendOffsets.data(), particleType,
                   recv.data(), recvCounts.data(), recvOffsets.data(), particleType, comm);
-    // A move between two other ranks can change this rank's bond routes.
+    // A move between two other ranks can change this rank's bonded routes.
     if (bonded)
         bonded->updateOwners(*this, recv);
     if (outgoing || incoming) {

@@ -154,11 +154,12 @@ public:
         data.potential = 0;
         data.diagnostics.evaluated.clear();
         data.diagnostics.evaluatedBonds.clear();
+        data.diagnostics.evaluatedAngles.clear();
         if (includeForces)
             data.forces.assign(data.owned.size(), Vec3());
         if (groups & data.neighborGroups)
             data.neighbors->prepare(data, includeForces);
-        if (groups & data.bondGroups)
+        if (groups & data.bondedGroups)
             data.bonded->prepare(data, includeForces);
     }
     double finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups, bool&) override {
@@ -168,7 +169,7 @@ public:
         if (includeForces) {
             if (groups & data.neighborGroups)
                 data.neighbors->returnForces(data);
-            if (groups & data.bondGroups)
+            if (groups & data.bondedGroups)
                 data.bonded->returnForces(data);
             // An undefined radial direction or a singular potential on a
             // single rank must fail collectively before any integration.
@@ -218,6 +219,8 @@ public:
             return createMpiCustomNonbondedKernel(platform);
         if (name == CalcHarmonicBondForceKernel::Name())
             return createMpiHarmonicBondKernel(platform);
+        if (name == CalcHarmonicAngleForceKernel::Name())
+            return createMpiHarmonicAngleKernel(platform);
         if (name == ConstraintsKernel::Name())
             return new ConstraintsKernel(name, platform);
         if (name == SitesKernel::Name())

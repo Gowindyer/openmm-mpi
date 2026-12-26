@@ -32,17 +32,28 @@ def main():
             raise ValueError("Frame order differs between positions and reference results")
         # The reference array axis is independent of the XML force group.
         names = ref["force_names"].tolist()
-        terms = [names.index("harmonic_bond"), names.index("repulsion_attraction")]
+        terms = [names.index(name) for name in ("harmonic_bond", "harmonic_angle", "repulsion_attraction")]
         positions = coords["positions_nm"]
         energies = ref["energies_kj_mol"][:, terms]
         forces = ref["forces_kj_mol_nm"][:, terms]
+        totals = ref["total_energy_kj_mol"]
+        total_forces = ref["total_forces_kj_mol_nm"]
     args.output.mkdir(parents=True, exist_ok=True)
-    # Preserve the full XML so the test can also check collective rejection.
     (args.output / "system.xml").write_bytes((args.source / CASE / "approved_system.xml").read_bytes())
-    with (args.output / "bonded_frames.txt").open("w", encoding="ascii") as output:
+    with (args.output / "full_frames.txt").open("w", encoding="ascii") as output:
         for i, label in enumerate(labels):
-            print(label, *(format(value, ".17g") for value in energies[i]), file=output)
-            np.savetxt(output, np.column_stack((positions[i], *forces[i])), fmt="%.17g")
+            print(label, file=output)
+            np.savetxt(output, positions[i], fmt="%.17g")
+            for mask in range(2, 16, 2):
+                if mask == 14:
+                    # Use the saved full-system result for the all-groups check.
+                    energy, force = totals[i], total_forces[i]
+                else:
+                    selected = [j for j in range(3) if mask & (1 << (j+1))]
+                    energy = energies[i, selected].sum()
+                    force = forces[i, selected].sum(axis=0)
+                print(mask, format(energy, ".17g"), file=output)
+                np.savetxt(output, force, fmt="%.17g")
 
 
 if __name__ == "__main__":
