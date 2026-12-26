@@ -1,0 +1,378 @@
+#include "MpiCpuPlatform.h"
+#include "openmm/Context.h"
+#include "openmm/CustomNonbondedForce.h"
+#include "openmm/HarmonicBondForce.h"
+#include "openmm/OpenMMException.h"
+#include "openmm/System.h"
+#include "openmm/VerletIntegrator.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <set>
+#include <stdexcept>
+
+using namespace OpenMM;
+using namespace std;
+
+namespace {
+using Key = array<int, 3>;
+const int fields = State::Positions | State::Velocities | State::Forces | State::Energy;
+
+void check(bool condition, const string& message) {
+    if (!condition)
+        throw runtime_error(message);
+}
+
+void near(double actual, double expected, double tol, const string& field) {
+    check(abs(actual-expected) <= tol*max(1.0, abs(expected)),
+          field+" mismatch: "+to_string(actual)+" vs "+to_string(expected));
+}
+
+void makeBox(System& system, int count) {
+    system.setDefaultPeriodicBoxVectors(Vec3(6, 0, 0), Vec3(0, 5, 0), Vec3(0, 0, 4));
+    for (int i = 0; i < count; i++)
+        system.addParticle(1.5+i%5);
+}
+
+CustomNonbondedForce& addTerm(System& system, double cutoff, int group, bool lj = false) {
+    auto* force = new CustomNonbondedForce(lj ?
+            "4*strength*w1*w2*(s^12-s^6); s=0.38/r" : "strength*w1*w2*(r-0.7)^2");
+    system.addForce(force);
+    force->setNonbondedMethod(CustomNonbondedForce::CutoffPeriodic);
+    force->setCutoffDistance(cutoff);
+    force->setForceGroup(group);
+    force->addGlobalParameter("strength", 0.7);
+    force->addPerParticleParameter("w");
+    for (int i = 0; i < system.getNumParticles(); i++)
+        force->addParticle({0.5+0.125*(i%7)});
+    return *force;
+}
+
+// Exhaustive oracle over global IDs.  Use remainder independently of the
+// plugin's wrapped grid and pair ownership implementation.
+vector<Key> bruteForce(const System& system, const vector<Vec3>& positions, int groups) {
+    Vec3 box[3];
+    system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
+    vector<Key> expected;
+    for (int f = 0; f < system.getNumForces(); f++) {
+        const auto& force = dynamic_cast<const CustomNonbondedForce&>(system.getForce(f));
+        if (!(groups & (1<<force.getForceGroup())))
+            continue;
+        set<pair<int, int>> excluded;
+        for (int k = 0; k < force.getNumExclusions(); k++) {
+            int a, b;
+            force.getExclusionParticles(k, a, b);
+            excluded.insert(minmax(a, b));
+        }
+        for (int i = 0; i < system.getNumParticles(); i++)
+            for (int j = i+1; j < system.getNumParticles(); j++) {
+                Vec3 d = positions[j]-positions[i];
+                for (int k = 0; k < 3; k++)
+                    d[k] = remainder(d[k], box[k][k]);
+                if (sqrt(d.dot(d)) < force.getCutoffDistance() && !excluded.count({i, j}))
+                    expected.push_back({f, i, j});
+            }
+    }
+    return expected;
+}
+
+void verifyPairs(MpiCpuPlatform& platform, const Context& context, const State& state, int rank, int size, int groups) {
+    const auto& local = platform.getPairDiagnostics(context).evaluated;
+    auto ids = platform.getOwnedIds(context);
+    set<int> owned(ids.begin(), ids.end());
+    vector<int> packed;
+    for (auto key : local) {
+        check(owned.count(key[1]) && key[1] < key[2], "Incorrect pair owner or ordering");
+        packed.insert(packed.end(), key.begin(), key.end());
+    }
+    int n = packed.size();
+    vector<int> counts(size), offsets(size);
+    MPI_Gather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, 0, MPI_COMM_WORLD);
+    exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+    vector<int> all(offsets.back()+counts.back());
+    MPI_Gatherv(packed.data(), n, MPI_INT, all.data(), counts.data(), offsets.data(), MPI_INT, 0, MPI_COMM_WORLD);
+    if (rank == 0) {
+        vector<Key> result;
+        for (size_t i = 0; i < all.size(); i += 3)
+            result.push_back({all[i], all[i+1], all[i+2]});
+        sort(result.begin(), result.end());
+        auto expected = bruteForce(context.getSystem(), state.getPositions(), groups);
+        check(result == expected, "Pair multiset differs from brute force (actual "+to_string(result.size())+
+                                  ", expected "+to_string(expected.size())+")");
+    }
+}
+
+void compareState(const State& actual, const State& ref, double tol) {
+    check(actual.getStepCount() == ref.getStepCount(), "Incorrect step count");
+    near(actual.getTime(), ref.getTime(), tol, "time");
+    near(actual.getPotentialEnergy(), ref.getPotentialEnergy(), tol, "potential");
+    near(actual.getKineticEnergy(), ref.getKineticEnergy(), tol, "kinetic");
+    Vec3 net;
+    for (size_t i = 0; i < ref.getPositions().size(); i++) {
+        net += actual.getForces().at(i);
+        for (int j = 0; j < 3; j++) {
+            near(actual.getPositions().at(i)[j], ref.getPositions()[i][j], tol, "position");
+            near(actual.getVelocities().at(i)[j], ref.getVelocities()[i][j], tol, "velocity");
+            near(actual.getForces().at(i)[j], ref.getForces()[i][j], tol, "force");
+        }
+    }
+    check(sqrt(net.dot(net)) < 1e-10, "Nonzero net force after reverse exchange");
+}
+
+void testCells(MpiCpuPlatform& platform, int rank, int size) {
+    System system;
+    makeBox(system, 256);
+    auto& first = addTerm(system, 1.9, 1);
+    first.addExclusion(1, 0);
+    auto& second = addTerm(system, 1.0, 2);
+    second.addExclusion(3, 2);
+    vector<Vec3> pos;
+    VerletIntegrator referenceIntegrator(0.001);
+    unique_ptr<Context> reference;
+    if (rank == 0) {
+        // Periodic corner, rank boundary, just inside/outside and exactly at
+        // cutoff, and a pair separated by an entire intervening thin slab.
+        pos = {{0.1, 0.1, 0.1}, {5.9, 4.9, 3.9}, {2.9, 1, 1}, {3, 1, 1},
+               {0, 2, 2}, {1, 2, 2}, {0.99999, 2, 2}, {1.00001, 2, 2},
+               {1.45, 3, 2}, {3.05, 3, 2}, {-6.25, 0, 0}, {12.2, 0, 0}};
+        mt19937 rng(913);
+        uniform_real_distribution<double> rand01(0, 1);
+        while (pos.size() < 256)
+            pos.emplace_back(6*rand01(rng), 5*rand01(rng), 4*rand01(rng));
+        reference.reset(new Context(system, referenceIntegrator, Platform::getPlatformByName("Reference")));
+        reference->setPositions(pos);
+    }
+    for (string scale : {"0.5", "1", "2"}) {
+        VerletIntegrator verlet(0.001);
+        Context mpi(system, verlet, platform, {{"CellScale", scale}});
+        mpi.setPositions(pos);
+        platform.recordPairs(mpi, true);
+        for (int mask : {-1, 2, 4, 0}) {
+            State state = mpi.getState(fields, false, mask);
+            verifyPairs(platform, mpi, state, rank, size, mask);
+            if (rank == 0)
+                compareState(state, reference->getState(fields, false, mask), 1e-10);
+            else
+                check(state.getForces().empty(), "Non-root global force buffer");
+            const auto& stats = platform.getPairDiagnostics(mpi);
+            check(stats.builds == 1, "Rebuilt unchanged Verlet list");
+            if (mask == -1) {
+                int ghosts = stats.ghosts, work = stats.evaluated.size(), maxWork = 0, total = 0;
+                MPI_Reduce(&work, &maxWork, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+                MPI_Reduce(&work, &total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+                int allGhosts = 0;
+                MPI_Reduce(&ghosts, &allGhosts, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+                if (rank == 0)
+                    cout << "N=256 ranks=" << size << " cellScale=" << scale << " pairs=" << total
+                         << " ghosts/owned=" << allGhosts/256.0 << " max/mean pair work=" << maxWork*double(size)/total << endl;
+            }
+        }
+    }
+}
+
+void testLennardJones(MpiCpuPlatform& platform, int rank, int size) {
+    System system;
+    makeBox(system, 8);
+    auto& force = addTerm(system, 1.25, 0, true);
+    force.addExclusion(5, 4);
+    VerletIntegrator verlet(0.002), cpuVerlet(0.002), refVerlet(0.002);
+    Context mpi(system, verlet, platform);
+    platform.recordPairs(mpi, true);
+    unique_ptr<Context> cpu, reference;
+    vector<Vec3> pos, vel;
+    if (rank == 0) {
+        // IDs 0 and 1 interact across the periodic seam. The reverse force
+        // reaches ID 1 before it migrates through x=6. IDs 2 and 3 straddle x=3.
+        pos = {{0.46, 0.5, 0.5}, {5.998, 0.5, 0.5}, {3.32, 2, 2}, {2.87, 2, 2},
+               {0.01, 4, 3}, {5.99, 4, 3}, {1.95, 3.5, 1}, {3.21, 3.5, 1}};
+        vel.resize(pos.size());
+        vel[1] = Vec3(1.5, 0, 0);
+        vel[6] = Vec3(1.0, 0, 0);
+        cpu.reset(new Context(system, cpuVerlet, Platform::getPlatformByName("CPU"), {{"Threads", "1"}}));
+        reference.reset(new Context(system, refVerlet, Platform::getPlatformByName("Reference")));
+        for (Context* c : {cpu.get(), reference.get()}) {
+            c->setPositions(pos);
+            c->setVelocities(vel);
+        }
+    }
+    mpi.setPositions(pos);
+    mpi.setVelocities(vel);
+    for (int step = 0; step <= 12; step++) {
+        if (step == 4) {
+            mpi.setParameter("strength", 0.42);
+            if (rank == 0) {
+                cpu->setParameter("strength", 0.42);
+                reference->setParameter("strength", 0.42);
+            }
+        }
+        auto actual = mpi.getState(fields);
+        verifyPairs(platform, mpi, actual, rank, size, -1);
+        if (rank == 0) {
+            compareState(actual, reference->getState(fields), 1e-10);
+            compareState(actual, cpu->getState(fields), 5e-5);
+            if (step == 1)
+                check(actual.getPositions()[1][0] > 6, "Expected a crossing after reverse exchange");
+        }
+        if (size > 1 && step == 1)
+            check(platform.getPairDiagnostics(mpi).builds == 2, "Migration failed to invalidate routes");
+        if (step < 12) {
+            verlet.step(1);
+            if (rank == 0) {
+                refVerlet.step(1);
+                cpuVerlet.step(1);
+            }
+        }
+    }
+    if (size > 1) {
+        if (rank == size-1)
+            mpi.setParameter("strength", 0.2);
+        bool failed = false;
+        try {
+            mpi.getState(State::Forces);
+        }
+        catch (const OpenMMException& e) {
+            failed = string(e.what()).find("global parameters") != string::npos;
+        }
+        check(failed, "Accepted mismatched global parameters");
+    }
+}
+
+void testSkin(MpiCpuPlatform& platform, int rank, int size) {
+    System system;
+    makeBox(system, 2);
+    addTerm(system, 1, 0);
+    VerletIntegrator verlet(0.01);
+    Context mpi(system, verlet, platform);
+    platform.recordPairs(mpi, true);
+    vector<Vec3> pos, vel;
+    if (rank == 0) {
+        pos = {{0.52, 0, 0}, {5.47, 0, 0}};
+        vel = {{-1, 0, 0}, {1, 0, 0}};
+    }
+    mpi.setPositions(pos);
+    mpi.setVelocities(vel);
+    for (int step = 0; step <= 12; step++) {
+        const auto state = mpi.getState(fields);
+        verifyPairs(platform, mpi, state, rank, size, -1);
+        const auto& stats = platform.getPairDiagnostics(mpi);
+        if (step == 0 && rank == 0)
+            check(stats.candidates == 1 && stats.evaluated.empty(), "Incorrect initial skin pair");
+        if (step == 4 && rank == 0)
+            check(stats.builds == 1 && stats.evaluated.size() == 1, "Stale halo or missing buffered pair");
+        if (step == 12)
+            check(stats.builds == 2, "Half-skin motion did not trigger collective rebuild");
+        if (step < 12)
+            verlet.step(1);
+    }
+    if (rank == 0)
+        pos = {{0.2, 0, 0}, {0.6, 0, 0}};
+    mpi.setPositions(pos);
+    auto state = mpi.getState(fields);
+    verifyPairs(platform, mpi, state, rank, size, -1);
+    check(platform.getPairDiagnostics(mpi).builds == 3, "setPositions did not invalidate list");
+    if (rank == 0)
+        pos[1] = pos[0];
+    mpi.setPositions(pos);
+    bool failed = false;
+    try {
+        verlet.step(1);
+    }
+    catch (const OpenMMException& error) {
+        failed = string(error.what()).find("Nonfinite MpiCpu forces") != string::npos;
+    }
+    check(failed && mpi.getStepCount() == 12, "Singular pair failed to stop all ranks before integration");
+    if (rank == 0)
+        pos[1][0] = 0.6;
+    mpi.setPositions(pos);
+    verifyPairs(platform, mpi, mpi.getState(fields), rank, size, -1);
+}
+
+void testLocalHalo(MpiCpuPlatform& platform, int rank, int size) {
+    // A sparse halo in a box much wider than the cutoff. Every particle
+    // has six nearest neighbors at r=1 and all further shells are outside.
+    constexpr int nx = 64, ny = 32, nz = 32, n = nx*ny*nz;
+    System system;
+    system.setDefaultPeriodicBoxVectors(Vec3(nx, 0, 0), Vec3(0, ny, 0), Vec3(0, 0, nz));
+    auto* term = new CustomNonbondedForce("4*((0.85/r)^12-(0.85/r)^6)");
+    term->setNonbondedMethod(CustomNonbondedForce::CutoffPeriodic);
+    term->setCutoffDistance(1.1);
+    system.addForce(term);
+    vector<Vec3> positions;
+    for (int i = 0; i < n; i++) {
+        system.addParticle(1);
+        term->addParticle({});
+        if (rank == 0)
+            positions.emplace_back(i%nx+0.5, (i/nx)%ny+0.5, i/(nx*ny)+0.5);
+    }
+    double s6 = pow(0.85, 6);
+    for (string scale : {"0.5", "1", "2"}) {
+        VerletIntegrator verlet(0.001);
+        Context mpi(system, verlet, platform, {{"CellScale", scale}});
+        mpi.setPositions(positions);
+        auto state = mpi.getState(State::Forces | State::Energy);
+        const auto& stats = platform.getPairDiagnostics(mpi);
+        int expected = 0;
+        for (int x = 0; x < nx; x++) {
+            double center = (rank+0.5)*nx/size;
+            double distance = abs(remainder(x+0.5-center, nx))-0.5*nx/size;
+            if (distance > 0 && distance < 1.32)
+                expected += ny*nz;
+        }
+        check(stats.ghosts == expected, "Halo includes interior particles or misses boundary layers");
+        int localPairs = stats.candidates, total = 0, maxPairs = 0, ghosts = 0;
+        MPI_Reduce(&localPairs, &total, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&localPairs, &maxPairs, 1, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&stats.ghosts, &ghosts, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
+        if (rank == 0) {
+            check(total == 3*n, "Unexpected lattice pair count");
+            near(state.getPotentialEnergy(), 3*n*4*(s6*s6-s6), 2e-11, "lattice energy");
+            for (const Vec3& f : state.getForces())
+                check(f.dot(f) < 1e-20, "Unbalanced lattice force");
+            cout << "N=" << n << " LJ lattice ranks=" << size << " cellScale=" << scale
+                 << " pairs=" << total << " ghosts/owned=" << ghosts/double(n)
+                 << " max/mean pair work=" << maxPairs*double(size)/total << endl;
+        }
+    }
+}
+
+void testRejection(MpiCpuPlatform& platform, int rank, int size) {
+    auto reject = [&](auto change, const string& expected) {
+        System system;
+        makeBox(system, 4);
+        auto& term = addTerm(system, 1.1, 0);
+        if (rank == size-1)
+            change(system, term);
+        VerletIntegrator verlet(0.001);
+        try {
+            Context context(system, verlet, platform);
+        }
+        catch (const OpenMMException& e) {
+            check(string(e.what()).find(expected) != string::npos, e.what());
+            return;
+        }
+        throw runtime_error("Expected collective rejection of "+expected);
+    };
+    reject([](auto& s, auto&) { s.addForce(new HarmonicBondForce()); }, "Unsupported Force");
+    reject([](auto&, auto& f) { f.setEnergyFunction("r+missing"); }, "Unknown");
+    reject([](auto&, auto& f) { f.addInteractionGroup({0}, {1}); }, "interaction groups");
+    reject([](auto&, auto& f) { f.setCutoffDistance(2.1); }, "cutoff");
+    reject([](auto&, auto& f) { f.addExclusion(1, 2); f.addExclusion(2, 1); }, "duplicate");
+    reject([](auto&, auto& f) { f.setParticleParameters(2, {}); }, "parameter count");
+    if (size > 1) {
+        reject([](auto&, auto& f) { f.setCutoffDistance(1.2); }, "differ");
+        reject([](auto&, auto& f) { f.setParticleParameters(3, {0.25}); }, "differ");
+        reject([](auto&, auto& f) { f.addExclusion(1, 3); }, "differ");
+    }
+}
+}
+
+void testMpiPairs(MpiCpuPlatform& platform, int rank, int size) {
+    testRejection(platform, rank, size);
+    testCells(platform, rank, size);
+    testLennardJones(platform, rank, size);
+    testSkin(platform, rank, size);
+    testLocalHalo(platform, rank, size);
+}

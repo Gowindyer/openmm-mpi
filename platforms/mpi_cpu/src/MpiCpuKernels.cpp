@@ -1,4 +1,6 @@
 #include "MpiCpuPlatform.h"
+#include "MpiCustomNonbonded.h"
+#include "MpiNeighborList.h"
 #include "openmm/KernelFactory.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/ContextImpl.h"
@@ -34,14 +36,28 @@ public:
     void setVelocities(ContextImpl&, const vector<Vec3>& v) override {
         data.setField(v, &MpiCpuData::Particle::velocity);
     }
-    void computeShiftedVelocities(ContextImpl& context, double, vector<Vec3>& v) override {
-        getVelocities(context, v);
+    void computeShiftedVelocities(ContextImpl& context, double shift, vector<Vec3>& v) override {
+        vector<Vec3> local(data.owned.size());
+        for (size_t i = 0; i < local.size(); i++) {
+            const auto& p = data.owned[i];
+            local[i] = p.velocity;
+            if (shift != 0 && data.neighbors)
+                local[i] += data.forces[i]*(shift/context.getSystem().getParticleMass(p.id));
+        }
+        data.gather(v, local);
     }
     void getForces(ContextImpl&, vector<Vec3>& forces) override {
-        forces.assign(data.rank == 0 ? data.count : 0, Vec3());
+        if (data.neighbors)
+            data.gather(forces, data.forces);
+        else
+            forces.assign(data.rank == 0 ? data.count : 0, Vec3());
     }
-    void getEnergyParameterDerivatives(ContextImpl&, map<string, double>& derivs) override {
+    void getEnergyParameterDerivatives(ContextImpl& context, map<string, double>& derivs) override {
         derivs.clear();
+        // Explicit energy derivatives are rejected at construction. OpenMM
+        // still reports a zero entry for each undeclared global derivative.
+        for (const auto& parameter : context.getParameters())
+            derivs[parameter.first] = 0;
     }
     void getPeriodicBoxVectors(ContextImpl&, Vec3& a, Vec3& b, Vec3& c) const override {
         a = data.box[0];
@@ -78,7 +94,10 @@ public:
         if (limits[0] == 0 || limits[0] != -limits[1])
             throw OpenMMException("MpiCpu requires the same finite positive step size on every rank");
         int invalid = 0;
-        for (auto& p : data.owned) {
+        for (size_t i = 0; i < data.owned.size(); i++) {
+            auto& p = data.owned[i];
+            if (data.neighbors)
+                p.velocity += data.forces[i]*(dt/context.getSystem().getParticleMass(p.id));
             Vec3 next = p.position + p.velocity*dt;
             // Match the CPU leapfrog convention after the position update.
             p.velocity = (next-p.position)*(1/dt);
@@ -94,26 +113,76 @@ public:
         data.time += dt;
         data.step++;
     }
-    double computeKineticEnergy(ContextImpl& context, const VerletIntegrator&) override {
+    double computeKineticEnergy(ContextImpl& context, const VerletIntegrator& integrator) override {
         auto& data = dataFor(context);
         double energy = 0;
-        for (const auto& p : data.owned)
-            energy += 0.5*context.getSystem().getParticleMass(p.id)*p.velocity.dot(p.velocity);
+        for (size_t i = 0; i < data.owned.size(); i++) {
+            const auto& p = data.owned[i];
+            double mass = context.getSystem().getParticleMass(p.id);
+            Vec3 v = p.velocity;
+            if (data.neighbors)
+                v += data.forces[i]*(0.5*integrator.getStepSize()/mass);
+            energy += 0.5*mass*v.dot(v);
+        }
         MPI_Allreduce(MPI_IN_PLACE, &energy, 1, MPI_DOUBLE, MPI_SUM, data.comm);
         return energy;
     }
 };
 
-// These operations are empty only because preflight rejects every Force,
-// constraint and virtual site before kernel selection.
 class ForceKernel final : public CalcForcesAndEnergyKernel {
 public:
     using CalcForcesAndEnergyKernel::CalcForcesAndEnergyKernel;
     void initialize(const System&) override {}
-    void beginComputation(ContextImpl&, bool, bool, int) override {}
-    double finishComputation(ContextImpl&, bool, bool, int, bool&) override { return 0; }
+    void beginComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
+        auto& data = dataFor(context);
+        if (!data.neighbors)
+            return;
+        // All selected terms share one halo and one reverse exchange. Check
+        // rank agreement before a force group or a mutable parameter can diverge.
+        vector<double> settings = {double(groups), double(includeForces), double(includeEnergy)};
+        for (const auto& param : context.getParameters())
+            settings.push_back(param.second);
+        auto root = settings;
+        MPI_Bcast(root.data(), (int) root.size(), MPI_DOUBLE, 0, data.comm);
+        int mismatch = root != settings;
+        for (double v : settings)
+            if (!isfinite(v))
+                mismatch = 1;
+        MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_MAX, data.comm);
+        if (mismatch)
+            throw OpenMMException("MpiCpu force requests or global parameters differ across ranks or are nonfinite");
+        data.potential = 0;
+        data.diagnostics.evaluated.clear();
+        if (includeForces)
+            data.forces.assign(data.owned.size(), Vec3());
+        data.neighbors->prepare(data, includeForces);
+    }
+    double finishComputation(ContextImpl& context, bool includeForces, bool includeEnergy, int, bool&) override {
+        auto& data = dataFor(context);
+        if (!data.neighbors)
+            return 0;
+        if (includeForces) {
+            data.neighbors->returnForces(data);
+            // An undefined radial direction or a singular potential on a
+            // single rank must fail collectively before any integration.
+            int invalid = 0;
+            for (const auto& force : data.forces)
+                for (int j = 0; j < 3; j++)
+                    if (!isfinite(force[j]))
+                        invalid = 1;
+            MPI_Allreduce(MPI_IN_PLACE, &invalid, 1, MPI_INT, MPI_MAX, data.comm);
+            if (invalid)
+                throw OpenMMException("Nonfinite MpiCpu forces, check for overlapping particles");
+        }
+        if (includeEnergy)
+            MPI_Allreduce(MPI_IN_PLACE, &data.potential, 1, MPI_DOUBLE, MPI_SUM, data.comm);
+        if (!isfinite(data.potential))
+            throw OpenMMException("Nonfinite MpiCpu potential energy");
+        return data.potential;
+    }
 };
 
+// Preflight rejects all constraints and virtual sites.
 class ConstraintsKernel final : public ApplyConstraintsKernel {
 public:
     using ApplyConstraintsKernel::ApplyConstraintsKernel;
@@ -138,6 +207,8 @@ public:
             return new VerletKernel(name, platform);
         if (name == ForceKernel::Name())
             return new ForceKernel(name, platform);
+        if (name == CalcCustomNonbondedForceKernel::Name())
+            return createMpiCustomNonbondedKernel(platform);
         if (name == ConstraintsKernel::Name())
             return new ConstraintsKernel(name, platform);
         if (name == SitesKernel::Name())

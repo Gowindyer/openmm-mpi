@@ -3,11 +3,21 @@
 
 #include "openmm/internal/DistributedPlatform.h"
 #include "openmm/Vec3.h"
+#include <array>
+#include <memory>
 #include <mpi.h>
 
 namespace OpenMM {
 
 struct MpiCpuData;
+class MpiNeighborList;
+
+struct MpiPairDiagnostics {
+    int ghosts = 0, builds = 0;
+    size_t candidates = 0;
+    // Force index, lower global ID, higher global ID. Only collected on request.
+    std::vector<std::array<int, 3>> evaluated;
+};
 
 class MpiCpuPlatform final : public DistributedPlatform {
 public:
@@ -24,6 +34,9 @@ public:
     // Local diagnostics for the ownership and memory tests.
     std::vector<int> getOwnedIds(const Context& context) const;
     size_t getParticleStorageBytes(const Context& context) const;
+    void recordPairs(Context& context, bool enable) const;
+    const MpiPairDiagnostics& getPairDiagnostics(const Context& context) const;
+    const std::string& getPropertyValue(const Context& context, const std::string& property) const override;
 private:
     const MpiCpuData& getData(const Context& context) const;
 };
@@ -33,13 +46,15 @@ struct MpiCpuData {
         int id;
         Vec3 position, velocity;
     };
-    explicit MpiCpuData(const System& system);
+    MpiCpuData(const System& system, const std::string& cellScale);
+    static double parseCellScale(const std::string& value);
     ~MpiCpuData();
     MpiCpuData(const MpiCpuData&) = delete;
     MpiCpuData& operator=(const MpiCpuData&) = delete;
 
     void setField(const std::vector<Vec3>& values, Vec3 Particle::*field);
     void getField(std::vector<Vec3>& values, Vec3 Particle::*field) const;
+    void gather(std::vector<Vec3>& values, const std::vector<Vec3>& local) const;
     void migrate();
     int owner(double x) const;
 
@@ -48,8 +63,14 @@ struct MpiCpuData {
     int rank, size, count;
     Vec3 box[3];
     double time = 0;
+    double potential = 0;
     long long step = 0;
     std::vector<Particle> owned;
+    std::vector<Vec3> forces;
+    std::unique_ptr<MpiNeighborList> neighbors;
+    std::string cellScale;
+    MpiPairDiagnostics diagnostics;
+    bool recordPairs = false;
 };
 
 KernelFactory* createMpiCpuKernelFactory();

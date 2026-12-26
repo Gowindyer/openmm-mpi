@@ -1,4 +1,5 @@
 #include "MpiCpuPlatform.h"
+#include "MpiCustomNonbonded.h"
 #include "openmm/Context.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/System.h"
@@ -17,6 +18,8 @@ extern "C" void registerPlatforms() {
 }
 
 MpiCpuPlatform::MpiCpuPlatform() {
+    platformProperties.push_back("CellScale");
+    setPropertyDefaultValue("CellScale", "1");
     KernelFactory* factory = createMpiCpuKernelFactory();
     registerKernelFactory(CalcForcesAndEnergyKernel::Name(), factory);
     registerKernelFactory(UpdateStateDataKernel::Name(), factory);
@@ -24,6 +27,7 @@ MpiCpuPlatform::MpiCpuPlatform() {
     registerKernelFactory(VirtualSitesKernel::Name(), factory);
     registerKernelFactory(MinimizeKernel::Name(), factory);
     registerKernelFactory(IntegrateVerletStepKernel::Name(), factory);
+    registerKernelFactory(CalcCustomNonbondedForceKernel::Name(), factory);
 }
 
 const string& MpiCpuPlatform::getName() const {
@@ -34,11 +38,11 @@ const string& MpiCpuPlatform::getName() const {
 namespace {
 // Keep the version and supported features together.  The enum order gives a
 // deterministic error on all ranks even when several inputs are invalid.
-enum Issue { OK, Empty, Force, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
-constexpr int compatibilityVersion = 1;
-const char* issueMessages[] = {"", "empty System", "no Force classes are supported", "constraints are unsupported",
+enum Issue { OK, Empty, Constraint, VirtualSite, Mass, Box, Properties, IntegratorType, Step, Bound };
+constexpr int compatibilityVersion = 2;
+const char* issueMessages[] = {"", "empty System", "constraints are unsupported",
     "virtual sites are unsupported", "masses must be finite and positive", "expected a fixed orthorhombic box",
-    "platform properties are unsupported", "expected VerletIntegrator", "expected a finite positive step size",
+    "invalid platform properties (CellScale must be 0.5, 1 or 2)", "expected VerletIntegrator", "expected a finite positive step size",
     "integrator already bound to a different Context"};
 
 Issue checkLocal(const System& system, const Integrator& integrator, const Vec3* box, bool properties, bool bound) {
@@ -52,8 +56,6 @@ Issue checkLocal(const System& system, const Integrator& integrator, const Vec3*
         return Step;
     if (system.getNumParticles() == 0)
         return Empty;
-    if (system.getNumForces() != 0)
-        return Force;
     if (system.getNumConstraints() != 0)
         return Constraint;
     for (int i = 0; i < system.getNumParticles(); i++) {
@@ -85,8 +87,18 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
 
     Vec3 box[3];
     system.getDefaultPeriodicBoxVectors(box[0], box[1], box[2]);
-    int local[] = {checkLocal(system, integrator, box, !properties.empty(), integratorInUse),
+    string scale = properties.count("CellScale") ? properties.at("CellScale") : getPropertyDefaultValue("CellScale");
+    bool invalid = properties.size() != properties.count("CellScale") || MpiCpuData::parseCellScale(scale) == 0;
+    int local[] = {checkLocal(system, integrator, box, invalid, integratorInUse),
                    compatibilityVersion, -compatibilityVersion, system.getNumParticles(), -system.getNumParticles()};
+    array<unsigned char, 20> fingerprint{};
+    string forceError;
+    try {
+        fingerprint = validateMpiForces(system, box);
+    }
+    catch (const exception& error) {
+        forceError = error.what();
+    }
     int agreed[5];
     MPI_Allreduce(local, agreed, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if (agreed[1] != -agreed[2])
@@ -95,15 +107,30 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
         throw OpenMMException(string("MpiCpu preflight failed: ")+issueMessages[agreed[0]]);
     if (agreed[3] != -agreed[4])
         throw OpenMMException("MpiCpu particle counts differ across ranks");
+    int rank, size;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    int failed = forceError.empty() ? size : rank;
+    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if (failed != size) {
+        int length = (int) forceError.size();
+        MPI_Bcast(&length, 1, MPI_INT, failed, MPI_COMM_WORLD);
+        forceError.resize(length);
+        MPI_Bcast(forceError.data(), length, MPI_CHAR, failed, MPI_COMM_WORLD);
+        throw OpenMMException("MpiCpu preflight failed: "+forceError);
+    }
+    auto referenceFingerprint = fingerprint;
+    MPI_Bcast(referenceFingerprint.data(), (int) fingerprint.size(), MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
 
-    // Compare all supported inputs exactly with bounded scratch space.  Finish
+    // Compare the remaining inputs exactly with bounded scratch space.  Finish
     // the same broadcasts everywhere before reporting any discrepancy.
     double settings[] = {box[0][0], box[1][1], box[2][2], integrator.getStepSize(),
-                         integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups())};
+                         integrator.getConstraintTolerance(), double(integrator.getIntegrationForceGroups()),
+                         MpiCpuData::parseCellScale(scale)};
     double reference[1024];
-    copy(settings, settings+6, reference);
-    MPI_Bcast(reference, 6, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    int mismatch = !equal(settings, settings+6, reference);
+    copy(begin(settings), end(settings), reference);
+    MPI_Bcast(reference, (int) std::size(settings), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    int mismatch = fingerprint != referenceFingerprint || !equal(begin(settings), end(settings), reference);
     for (int start = 0; start < agreed[3]; ) {
         int n = min(1024, agreed[3]-start);
         for (int i = 0; i < n; i++)
@@ -120,7 +147,14 @@ void MpiCpuPlatform::contextPreflight(const System& system, const Integrator& in
 }
 
 void MpiCpuPlatform::contextCreated(ContextImpl& context, const map<string, string>& properties) const {
-    context.setPlatformData(new MpiCpuData(context.getSystem()));
+    context.setPlatformData(new MpiCpuData(context.getSystem(), properties.count("CellScale") ?
+                                           properties.at("CellScale") : getPropertyDefaultValue("CellScale")));
+}
+
+const string& MpiCpuPlatform::getPropertyValue(const Context& context, const string& property) const {
+    if (property == "CellScale")
+        return getData(context).cellScale;
+    return Platform::getPropertyValue(context, property);
 }
 
 void MpiCpuPlatform::contextDestroyed(ContextImpl& context) const {
@@ -145,5 +179,17 @@ vector<int> MpiCpuPlatform::getOwnedIds(const Context& context) const {
 }
 
 size_t MpiCpuPlatform::getParticleStorageBytes(const Context& context) const {
-    return getData(context).owned.capacity()*sizeof(MpiCpuData::Particle);
+    const auto& data = getData(context);
+    return data.owned.capacity()*sizeof(MpiCpuData::Particle)+data.forces.capacity()*sizeof(Vec3);
+}
+
+void MpiCpuPlatform::recordPairs(Context& context, bool enable) const {
+    getData(context); // Check the platform before accessing mutable data.
+    auto& data = *static_cast<MpiCpuData*>(getContextImpl(context).getPlatformData());
+    data.recordPairs = enable;
+    vector<array<int, 3>>().swap(data.diagnostics.evaluated);
+}
+
+const MpiPairDiagnostics& MpiCpuPlatform::getPairDiagnostics(const Context& context) const {
+    return getData(context).diagnostics;
 }
